@@ -75,6 +75,7 @@ public:
     void beginDwell(const wifi::DwellContext& context);
     wifi::DwellDecode finishDwell();
     Snapshot snapshot() const;
+    void discardPendingIq();
 
 private:
     enum class PacketStage { IdentifyFormat, HtSignal, Data };

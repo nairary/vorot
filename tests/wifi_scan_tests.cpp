@@ -371,6 +371,13 @@ void testDecoder(const std::filesystem::path& dir)
     IqBlock block;
     CHECK(small_queue.pop(block) && !block.end_of_dwell && block.segment == 61);
     CHECK(small_queue.pop(block) && block.end_of_dwell && block.segment == 61);
+    CHECK(small_queue.push(std::span(&sample, 1), 0, 62));
+    CHECK(!small_queue.push(std::span(&sample, 1), 1, 62));
+    small_queue.discardPending();
+    CHECK(small_queue.stats().queued == 0);
+    CHECK(small_queue.push(std::span(&sample, 1), 0, 63));
+    CHECK(small_queue.pop(block) && block.segment == 63 && !block.discontinuity);
+
 
     WiFiDemodulator decoder(512);
     const DwellContext context{ch6, 71, {ch6.frequencyHz(), 20e6, 30}, start};

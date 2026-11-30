@@ -57,6 +57,8 @@ public:
         block = std::move(queue_.front()); queue_.pop_front(); return true;
     }
 
+    void discardPending() { std::lock_guard lock(mutex_); queue_.clear(); gap_ = false; }
+
     void close() { std::lock_guard lock(mutex_); closed_ = true; cv_.notify_all(); }
 
     Stats stats() const { std::lock_guard lock(mutex_); return {dropped_,overflows_,queue_.size()}; }

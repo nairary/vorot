@@ -6,8 +6,6 @@
 #include <numbers>
 #include <fftw3.h>
 
-#include "Core.h"
-
 class RealTimeFFT {
 public:
     RealTimeFFT(size_t fftSize);

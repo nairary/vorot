@@ -137,6 +137,8 @@
     <ClInclude Include="Source\PlotFunctions.h" />
     <ClInclude Include="Source\RealTimeViewer.h" />
     <ClInclude Include="Source\ReaTimeFFT.h" />
+    <ClInclude Include="Source\RxLifecycle.h" />
+    <ClInclude Include="Source\RxStream.h" />
     <ClInclude Include="Source\USRPDevice.h" />
     <ClInclude Include="Source\MacFrameParser.h" />
     <ClInclude Include="Source\WifiBcc.h" />
