@@ -15,6 +15,7 @@ struct IqBlock {
         segment = 0,    // порядковый номер сегмента, если в usrp было переполнение
         token = 0;      // счётчик включения и выключения потока с usrp
     bool discontinuity = false;
+    bool end_of_dwell = false;
 };
 // Single producer, single consumer. Drop newest, never wait for free space.
 // The next accepted block carries the gap marker, even if no more data arrives yet.
@@ -34,6 +35,19 @@ public:
         }
         queue_.push_back({{samples.begin(),samples.end()},first,segment,token,gap || gap_});
         gap_ = false; cv_.notify_one(); return true;
+    }
+
+    // The receive owner submits one terminal marker after the last dwell block.
+    // It must reach the consumer even if the last data block was dropped.
+    void endDwell(uint64_t segment, uint64_t token) {
+        std::lock_guard lock(mutex_);
+        IqBlock marker;
+        marker.segment = segment;
+        marker.token = token;
+        marker.end_of_dwell = true;
+        queue_.push_back(std::move(marker));
+        gap_ = false;
+        cv_.notify_one();
     }
 
     bool pop(IqBlock& block) {

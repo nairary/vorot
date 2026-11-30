@@ -30,7 +30,7 @@ void LLTFSynchronizer::reset(uint64_t first)
 void LLTFSynchronizer::append(std::span<const std::complex<int16_t>> samples)
 {
     for (auto x : samples)
-        history_.emplace_back(x.real() / 32768.0, x.imag() / 32768.0);
+        history_.emplace_back(x.real() / wifi::sc16_scale, x.imag() / wifi::sc16_scale);
 }
 
 void LLTFSynchronizer::candidate(const LStfEvent& event)
@@ -38,16 +38,26 @@ void LLTFSynchronizer::candidate(const LStfEvent& event)
     pending_.push_back(event);
 }
 
-std::vector<LLTFSyncEvent> LLTFSynchronizer::process(uint64_t segment, uint64_t& rejected)
+std::vector<LLTFSyncEvent> LLTFSynchronizer::process(uint64_t segment, uint64_t& rejected, bool end_of_dwell)
 {
     std::vector<LLTFSyncEvent> result;
     while (!pending_.empty())
     {
         const auto event = pending_.front();
         const auto begin = std::max<uint64_t>({ltf_offset, first_ + 32, event.sample_index + 128});
-        const auto end = event.sample_index + 288;
+        auto end = event.sample_index + 288;
         if (endIndex() < end + wifi::legacy_data_start)
-            break;
+        {
+            if (!end_of_dwell)
+                break;
+            if (endIndex() < begin + wifi::legacy_data_start)
+            {
+                pending_.pop_front();
+                ++rejected;
+                continue;
+            }
+            end = endIndex() - wifi::legacy_data_start + 1;
+        }
 
         pending_.pop_front();
         double best = 0;

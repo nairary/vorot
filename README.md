@@ -15,6 +15,35 @@ After a valid L-SIG, the decoder looks for the rotated HT-SIG constellation only
 
 MAC parsing covers management and data headers, four-address data, QoS and HT Control, ACK, CTS, RTS, PS-Poll, CF-End variants, basic/compressed/Multi-TID Block Ack and Block Ack Request, and Control Wrapper for supported carried frames. In an HT A-MPDU, each subframe has its own FCS check. An invalid delimiter ends extraction at that boundary. A bad FCS rejects that MPDU. The parser exposes the outer MAC header for A-MSDU and protected frames, with A-MSDU payload addresses and decryption outside its scope.
 
+## Scan Wi-Fi channels
+
+With the USRP connected and the manual stream stopped, select **Scan Wi-Fi 2.4 GHz** or **Scan Wi-Fi 5 GHz** in the Wi-Fi reception section. The scan uses the existing Wi-Fi receive path and one UHD RX streamer. It sets the actual rate to 20 MS/s and restores the manual rate and tuning afterward. **Stop Scan** ends acquisition and keeps the observations already received. **Clear Results** clears the scan tables while idle. **Export CSV** writes `mac_inventory.csv` and `channel_statistics.csv` into a new timestamped subdirectory of `wifi_scans` under the application's working directory.
+
+The default sweep uses channels 1–13 at 2412–2472 MHz and these 5 GHz channels at centers of `5000 + 5 × channel` MHz.
+
+```text
+36 40 44 48 52 56 60 64 100 104 108 112 116 120 124 128 132 136 140 144 149 153 157 161 165
+```
+
+To override either band, create `wifi_scan_channels.txt` in the application's working directory. Each line starts with `2.4` or `5`, followed by space-separated channel numbers in acquisition order. Use `#` for comments. An omitted band uses its defaults.
+
+```text
+2.4 1 6 11
+5 36 40 44 48
+```
+
+These are selectable 20 MHz center channels for passive reception. Regional channel allocations vary. The 52–64 and 100–144 ranges commonly have DFS restrictions, and 2.4 GHz channels 12–13 and upper 5 GHz channels vary by region. Channel 14 and its 802.11b PHY are outside the OFDM scan. Configure the list for the location and radio.
+
+### Acquisition and measurements
+
+- UHD retunes with reception stopped and drains transition samples before each timed burst. The LO lock sensor is given up to 500 ms, followed by 20 ms of settling. Hardware without a lock sensor uses an 80 ms settling wait. The dwell itself is a finite 500 ms acquisition of 10,000,000 IQ samples at 20 MS/s, independent of the tuning, settling and decode time.
+- Hardware timestamps index the burst. Samples outside its interval and repeated sample positions are discarded. The UI reports receiver overruns, estimated missing samples, decoder queue drops, and timeouts. The decoder drains its accepted data before moving to the next channel. A partial dwell preserves usable results, and the device reports lock and receive failures.
+- Noise uses successive full 256-sample windows of `(I/32768)² + (Q/32768)²` mean power. Windows crossing gaps or overlapping detected transmissions are excluded where identifiable. At least 32 eligible windows and a positive estimate are needed. The 10th-percentile rank is `0.1 × (n − 1)` with linear interpolation between the adjacent sorted powers. Noise floor is `10 × log10(Pnoise)` in dBFS, with normalized complex reference power 1. This is a background-power estimate that can include interference.
+- The power of a PPDU is the mean normalized power of its 128 useful L-LTF samples. The SNR estimate is `10 × log10((Ptotal − Pnoise) / Pnoise)` when both the noise and the remainder are positive. The noise and power are paired within the same dwell and use its gain. Peak measurements retain their RX gain and segment. Signal levels are digital and uncalibrated.
+- Only FCS-verified MPDUs populate the inventory. Entries are keyed by MAC and channel. TA and RA occurrences count independently, and an MPDU contributes once to an entry's frame count. An A-MPDU can contain multiple verified MPDUs but provides at most one SNR measurement to its confirmed TA. ACK/CTS without a TA and PPDUs with ambiguous transmitters contribute to the channel's unattributed SNR statistics. RA-only records have no transmitter SNR. Filter individual or group addresses using **Address scope**. An RA may be the destination of an overheard transmission and may not itself have been heard on the channel.
+- Channel PHY counters accumulate across completed and partial dwells. Legacy rates above 6 Mb/s are distinguished by valid L-SIG. At 6 Mb/s, a legacy MPDU must verify before its PPDU is counted as Legacy. HT-mixed identification uses validated HT-SIG, with unsupported HT configurations counted separately. Other L-LTF-confirmed PPDUs without sufficient PHY evidence are Unknown. VHT, HE and EHT DATA decoding is outside the scan. The MAC CSV PHY counts are verified-transmitter PPDUs. Channel statistics include detected PPDUs and verified MPDUs by format.
+- Last-seen times are approximate UTC times derived from host burst start plus the sample offset. Results are held in memory with a limit of 8,192 MAC/channel entries. Existing entries continue updating at the limit. A short passive scan observes only transmissions available during the dwell.
+
 ## Run offline tests
 
 Build the receiver tests with CMake 3.20 or newer, a C++20 compiler, and the FFTW single-precision development files. The test target runs without UHD, SDR hardware, and the GUI.
@@ -27,7 +56,7 @@ ctest --test-dir build/wifi-tests -C Release --output-on-failure
 
 If CMake needs explicit FFTW paths, pass `-DFFTW3_INCLUDE_DIR=<directory containing fftw3.h>` and `-DFFTW3F_LIBRARY=<FFTW single-precision library>` at configuration. On Windows with a DLL build of FFTW, add the directory containing `libfftw3f-3.dll` to `PATH` before running CTest.
 
-The four suites exercise BCC and descrambling, MAC address roles and FCS, byte-for-byte DATA recovery, and the threaded receive worker. The worker tests add CFO, AWGN, multipath and timing offsets to the reference IQ, deliver it across uneven blocks, and verify gap handling and the bounded frame history. Invalid L-SIG and HT-SIG, unsupported HT configurations, and corrupt FCS have dedicated vectors.
+The receiver suites exercise BCC and descrambling, MAC address roles and FCS, byte-for-byte DATA recovery, and the threaded receive worker. The worker tests add CFO, AWGN, multipath and timing offsets to the reference IQ, deliver it across uneven blocks, and verify gap handling and the bounded frame history. Invalid L-SIG and HT-SIG, unsupported HT configurations, and corrupt FCS have dedicated vectors. The five scan suites cover channel plans, a full 500 ms timed capture with a mock radio, interruptions and loss, channel association and final-packet draining, PHY counters, noise and SNR, MAC deduplication, and CSV contents.
 
 ### Reference vectors
 

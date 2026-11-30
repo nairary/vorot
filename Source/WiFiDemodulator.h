@@ -5,8 +5,11 @@
 #include "LLTFSynchronizer.h"
 #include "MacFrameParser.h"
 #include "WifiDataDecoder.h"
+#include "WifiScanTypes.h"
 
+#include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -27,6 +30,7 @@ struct DecodedWifiFrame
     WifiPhyFormat format;
     unsigned rate_or_mcs;
     MacFrame mac;
+    std::optional<wifi::Channel> channel{};
 };
 
 struct WifiPacketDiagnostic
@@ -64,7 +68,12 @@ public:
     explicit WiFiDemodulator(size_t queue_capacity = 32);
     ~WiFiDemodulator();
     void enable(bool enabled, double actual_rate_hz);
-    void submit(std::span<const std::complex<int16_t>> samples, uint64_t first, uint64_t segment, bool gap);
+    bool submit(std::span<const wifi::Sc16> samples, uint64_t first, uint64_t segment, bool gap);
+
+    // Called by the single Wi-Fi receive owner. finishDwell drains the FIFO,
+    // including frames which complete in the last acquired samples.
+    void beginDwell(const wifi::DwellContext& context);
+    wifi::DwellDecode finishDwell();
     Snapshot snapshot() const;
 
 private:
@@ -80,12 +89,22 @@ private:
         WifiDataParameters data;
         PacketStage stage;
         bool aggregated = false;
+        double lltf_power = 0;
+    };
+
+    struct ScanDwell
+    {
+        wifi::DwellContext context;
+        wifi::DwellDecode decode;
+        bool finished = false;
     };
 
     void run();
-    void processPart(std::span<const std::complex<int16_t>> samples, uint64_t segment, Snapshot& batch);
-    bool advancePacket(PendingPacket& packet, Snapshot& batch);
-    void parseMpdu(const PendingPacket& packet, std::span<const uint8_t> mpdu, Snapshot& batch);
+    void processPart(std::span<const wifi::Sc16> samples, uint64_t segment, Snapshot& batch,
+                     ScanDwell* scan, bool end_of_dwell = false);
+    bool advancePacket(PendingPacket& packet, Snapshot& batch, ScanDwell* scan);
+    void parseMpdu(const PendingPacket& packet, std::span<const uint8_t> mpdu, size_t subframe,
+                   Snapshot& batch, ScanDwell* scan);
     void publish(Snapshot& batch);
     static void diagnose(const PendingPacket& packet, std::string_view message, Snapshot& batch);
 
@@ -93,6 +112,8 @@ private:
     mutable std::mutex mutex_;
     Snapshot state_;
     uint64_t generation_ = 0;
+    std::shared_ptr<ScanDwell> scan_;
+    std::condition_variable dwell_finished_;
 
     LStfDetector detector_;
     LLTFSynchronizer synchronizer_;
