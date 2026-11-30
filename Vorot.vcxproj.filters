@@ -110,6 +110,12 @@
     <ClInclude Include="Source\Core.h">
       <Filter>Файлы заголовков</Filter>
     </ClInclude>
+    <ClInclude Include="Source\RxLifecycle.h">
+      <Filter>Файлы заголовков</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\RxStream.h">
+      <Filter>Файлы заголовков</Filter>
+    </ClInclude>
     <ClInclude Include="Source\USRPDevice.h">
       <Filter>Файлы заголовков</Filter>
     </ClInclude>

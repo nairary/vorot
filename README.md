@@ -44,6 +44,14 @@ These are selectable 20 MHz center channels for passive reception. Regional chan
 - Channel PHY counters accumulate across completed and partial dwells. Legacy rates above 6 Mb/s are distinguished by valid L-SIG. At 6 Mb/s, a legacy MPDU must verify before its PPDU is counted as Legacy. HT-mixed identification uses validated HT-SIG, with unsupported HT configurations counted separately. Other L-LTF-confirmed PPDUs without sufficient PHY evidence are Unknown. VHT, HE and EHT DATA decoding is outside the scan. The MAC CSV PHY counts are verified-transmitter PPDUs. Channel statistics include detected PPDUs and verified MPDUs by format.
 - Last-seen times are approximate UTC times derived from host burst start plus the sample offset. Results are held in memory with a limit of 8,192 MAC/channel entries. Existing entries continue updating at the limit. A short passive scan observes only transmissions available during the dwell.
 
+## Switching between Wi-Fi and spectrum
+
+Stop the manual stream or the scan before selecting the next RX mode. One USRP worker owns reads and stream commands. It leaves `Stopping` after the reader has finished, UHD has accepted `STOP_CONTINUOUS`, residual IQ and metadata have been drained, and any scan settings have been restored. The next start joins the previous worker. A failed stop or drain leaves the controller in `Faulted`. The next start retries cleanup before sending a start command.
+
+The old manual Wi-Fi stop left the shared streamer's receive buffers undrained. The scan drained individual bursts to the first timeout and had no final cleanup gate after a failed burst stop or settings restore. UHD can hold both residual payload and cached errors across API calls. The old spectrum loop also dropped every short read, so successive valid fragments could leave the display without a new FFT frame. [UHD 4.10 receive and metadata cache implementation](https://github.com/EttusResearch/uhd/blob/2af4ddb96219a99d2300804830e0971f79557b23/host/lib/include/uhdlib/transport/rx_streamer_impl.hpp)
+
+The stop path consumes residual payload and cached metadata until two reads time out without data. For early scan cancellation it orders STOP after the scheduled burst start, then drains before restoring frequency, rate and gain. The spectrum path starts with an empty `IqAccumulator` and display, combines short reads, and clears its pending IQ on an overflow, sequence error or burst boundary. Transition logs record the UHD commands, cleanup result, actual settings and receive totals. The driver streamer is reused across sessions.
+
 ## Run offline tests
 
 Build the receiver tests with CMake 3.20 or newer, a C++20 compiler, and the FFTW single-precision development files. The test target runs without UHD, SDR hardware, and the GUI.
@@ -56,7 +64,7 @@ ctest --test-dir build/wifi-tests -C Release --output-on-failure
 
 If CMake needs explicit FFTW paths, pass `-DFFTW3_INCLUDE_DIR=<directory containing fftw3.h>` and `-DFFTW3F_LIBRARY=<FFTW single-precision library>` at configuration. On Windows with a DLL build of FFTW, add the directory containing `libfftw3f-3.dll` to `PATH` before running CTest.
 
-The receiver suites exercise BCC and descrambling, MAC address roles and FCS, byte-for-byte DATA recovery, and the threaded receive worker. The worker tests add CFO, AWGN, multipath and timing offsets to the reference IQ, deliver it across uneven blocks, and verify gap handling and the bounded frame history. Invalid L-SIG and HT-SIG, unsupported HT configurations, and corrupt FCS have dedicated vectors. The five scan suites cover channel plans, a full 500 ms timed capture with a mock radio, interruptions and loss, channel association and final-packet draining, PHY counters, noise and SNR, MAC deduplication, and CSV contents.
+The receiver suites exercise BCC and descrambling, MAC address roles and FCS, byte-for-byte DATA recovery, and the threaded receive worker. The worker tests add CFO, AWGN, multipath and timing offsets to the reference IQ, deliver it across uneven blocks, and verify gap handling and the bounded frame history. Invalid L-SIG and HT-SIG, unsupported HT configurations, and corrupt FCS have dedicated vectors. The five scan suites cover channel plans, a full 500 ms timed capture with a mock radio, interruptions and loss, channel association and final-packet draining, PHY counters, noise and SNR, MAC deduplication, and CSV contents. Three RX lifecycle suites exercise repeated manual and scan transitions with a mock streamer, delayed residual IQ and metadata, interruption and receive failures, rapid start and stop, and real FFTW output from new samples.
 
 ### Reference vectors
 

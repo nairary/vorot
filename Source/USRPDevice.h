@@ -20,7 +20,8 @@
 #include <vector>
 
 #include "ReaTimeFFT.h"
-#include "IqQueue.h"
+#include "RxLifecycle.h"
+#include "RxStream.h"
 #include "WiFiDemodulator.h"
 #include "WifiScanner.h"
 
@@ -32,13 +33,14 @@
 	public:
 		USRPDevice(bool& success);
 		~USRPDevice();
-		void StartStream();
+		bool StartStream(bool wifi_mode);
 		void StopStream();
-		bool IsStreaming() const { return stream_running.load(); }
+		rx::State GetRxState() const { return rx_lifecycle_.state(); }
+		std::string GetRxError() const { return rx_lifecycle_.error(); }
+		bool TakeSpectrumFrame(std::vector<float>& output);
 		bool IsRecording() const { return recording_running.load(); }
 		void StartRecording(double duration_seconds);
 		const std::filesystem::path& GetLastRecordingBasePath() const { return last_recording_base_path; }
-		void GetUSRPData(std::vector<float>& output_data, std::atomic_bool& is_data_ready, std::mutex& data_mutex);
 		
 		// Входная частота в МГц. Возвращает реальную частоту в МГц
 		double SetFrequency(const double frequency);
@@ -61,7 +63,6 @@
 		// Всё что касается wifi
 		void WiFiEnable(bool enabled);
 		WiFiDemodulator::Snapshot GetWiFiStatus() const { return wifi.snapshot(); }
-		void GetWiFiData(std::vector<float>& output_data, std::atomic_bool& is_data_ready, std::mutex& data_mutex);
 		bool StartWiFiScan(wifi::Band band);
 		void StopWiFiScan();
 		wifi::ScanSnapshot GetWiFiScanStatus() const { return wifi_scanner_.snapshot(); }
@@ -69,28 +70,36 @@
 	private:
 		std::vector<std::complex<int16_t>> usrpBuffer;
 		uhd::rx_streamer::sptr rx_stream;
-		std::atomic_uint64_t rx_overflows = 0, rx_sequence_errors = 0, rx_errors = 0;
 		uint64_t stream_segment = 0;
 		uhd::usrp::multi_usrp::sptr usrp_device;
-		uhd::rx_metadata_t md;
 		std::atomic<double> rx_gain = 30.0;
 		std::atomic<double> sample_rate = 20e6;
 		std::atomic<double> center_freq = 2437.0e6;
 		double master_clock_rate_ = 0;
 		std::mutex rx_control_mutex_;
-		uint64_t wifi_rx_revision_ = 0;
-		void GetWiFiData(std::stop_token stop, std::span<const wifi::Channel> channels);
+		uint64_t rx_settings_revision_ = 0;
+		std::optional<std::chrono::steady_clock::time_point> pending_burst_start_;
+		bool restore_settings_ = false;
+		bool cleanup_pending_ = false;
+		bool CanAdjustRx() const;
+		void QuiesceRx();
+		rx::Read ReceiveContinuous(std::span<wifi::Sc16> samples, uint64_t& revision, std::stop_token stop);
+		void GetUSRPData(std::stop_token stop, rx::Statistics& stats);
+		void GetWiFiData(std::stop_token stop, rx::Statistics& stats);
+		void GetWiFiData(std::stop_token stop, std::span<const wifi::Channel> channels, rx::Statistics& stats);
 		void WriteRecordingChunk(const std::complex<int16_t>* samples, size_t sample_count);
 		void FinishRecording();
-		std::atomic_bool stream_running = false;
 		std::atomic_bool recording_running = false;
 		std::mutex recording_mutex;
 		std::ofstream recording_file;
 		size_t recording_samples_remaining = 0;
 		std::filesystem::path last_recording_base_path;
 		std::unique_ptr<RealTimeFFT> fft_processor;
+		std::mutex spectrum_mutex_;
+		std::vector<float> spectrum_frame_;
+		bool spectrum_ready_ = false;
 
 		WiFiDemodulator wifi;
 		wifi::WifiScanner wifi_scanner_;
-		std::jthread wifi_scan_thread_;
+		rx::Lifecycle rx_lifecycle_;
 	};
