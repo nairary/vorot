@@ -6,6 +6,114 @@
 #include <stdexcept>
 //#include "Utils.h"
 
+namespace {
+
+using namespace std::chrono_literals;
+
+class UhdScanReceiver final : public wifi::ScanReceiver
+{
+public:
+    UhdScanReceiver(uhd::usrp::multi_usrp& usrp, uhd::rx_streamer& stream)
+        : usrp_(usrp), stream_(stream) {}
+
+    wifi::RxSettings tune(const wifi::Channel& channel, std::stop_token stop) override
+    {
+        usrp_.set_rx_freq(channel.frequencyHz());
+        const auto sensors = usrp_.get_rx_sensor_names();
+        const bool has_lo_lock = std::ranges::find(sensors, "lo_locked") != sensors.end();
+        if (has_lo_lock)
+        {
+            const auto deadline = std::chrono::steady_clock::now() + 500ms;
+            while (!stop.stop_requested() && !usrp_.get_rx_sensor("lo_locked").to_bool())
+            {
+                if (std::chrono::steady_clock::now() >= deadline)
+                    throw std::runtime_error("RX LO did not lock");
+                std::this_thread::sleep_for(10ms);
+            }
+        }
+        const auto settle = std::chrono::steady_clock::now() + (has_lo_lock ? 20ms : 80ms);
+        while (!stop.stop_requested() && std::chrono::steady_clock::now() < settle)
+            std::this_thread::sleep_for(5ms);
+        if (!stop.stop_requested())
+            discardSamples();
+        return {usrp_.get_rx_freq(), usrp_.get_rx_rate(), usrp_.get_rx_gain()};
+    }
+
+    wifi::ObservationTime startBurst(size_t samples, double rate_hz) override
+    {
+        constexpr auto lead = 50ms;
+        const auto start_tick = usrp_.get_time_now().to_ticks(rate_hz) +
+            std::llround(std::chrono::duration<double>(lead).count() * rate_hz);
+        start_ = uhd::time_spec_t::from_ticks(start_tick, rate_hz);
+        const auto host_start = std::chrono::system_clock::now() + lead;
+        scheduled_start_ = std::chrono::steady_clock::now() + lead;
+        rate_ = rate_hz;
+        uhd::stream_cmd_t command(uhd::stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE);
+        command.stream_now = false;
+        command.time_spec = start_;
+        command.num_samps = samples;
+        stream_.issue_stream_cmd(command);
+        return host_start;
+    }
+
+    wifi::ScanRead receive(std::span<wifi::Sc16> buffer) override
+    {
+        uhd::rx_metadata_t metadata;
+        const size_t count = stream_.recv(buffer.data(), buffer.size(), metadata, 0.05);
+        using Code = uhd::rx_metadata_t;
+        const auto code = metadata.error_code;
+        if (code == Code::ERROR_CODE_OVERFLOW || metadata.out_of_sequence)
+            return {0, std::nullopt, false, true, false};
+        if (code != Code::ERROR_CODE_NONE && code != Code::ERROR_CODE_TIMEOUT)
+            throw std::runtime_error(metadata.strerror());
+
+        wifi::ScanRead read{};
+        read.count = count;
+        read.end_of_burst = metadata.end_of_burst;
+        read.timeout = code == Code::ERROR_CODE_TIMEOUT;
+        if (count && metadata.has_time_spec)
+            read.first_sample = (metadata.time_spec - start_).to_ticks(rate_);
+        return read;
+    }
+
+    void stopBurst() override
+    {
+        uhd::stream_cmd_t command(uhd::stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS);
+        command.stream_now = true;
+        stream_.issue_stream_cmd(command);
+        // If cancelled before the timed command has fired, let UHD finish
+        // applying the queued start and stop before draining and retuning.
+        if (scheduled_start_)
+            std::this_thread::sleep_until(*scheduled_start_ + 10ms);
+        discardSamples();
+        scheduled_start_.reset();
+    }
+
+private:
+    void discardSamples()
+    {
+        // Retuning occurs with streaming stopped. Drain any packets still
+        // buffered by UHD before a timed start may establish a new segment.
+        for (unsigned reads = 0; reads < 128; ++reads)
+        {
+            uhd::rx_metadata_t metadata;
+            const auto count = stream_.recv(discard_.data(), discard_.size(), metadata, 0.01);
+            if (count == 0 && metadata.error_code == uhd::rx_metadata_t::ERROR_CODE_TIMEOUT)
+                return;
+        }
+        throw std::runtime_error("Could not drain the UHD receive buffer");
+    }
+
+    uhd::usrp::multi_usrp& usrp_;
+    uhd::rx_streamer& stream_;
+    uhd::time_spec_t start_;
+    std::optional<std::chrono::steady_clock::time_point> scheduled_start_;
+    double rate_ = wifi::sample_rate_hz;
+    std::vector<wifi::Sc16> discard_ = std::vector<wifi::Sc16>(32768);
+};
+
+}
+
 USRPDevice::USRPDevice(bool& success)
 	: fft_processor(std::make_unique<RealTimeFFT>(DEFAULT_FFT_SIZE))
 {
@@ -24,9 +132,13 @@ USRPDevice::USRPDevice(bool& success)
 		return;
 	}
 
-	usrp_device->set_rx_rate(sample_rate);
-	usrp_device->set_rx_freq(center_freq);
-	usrp_device->set_rx_gain(rx_gain);
+	usrp_device->set_rx_rate(sample_rate.load());
+	usrp_device->set_rx_freq(center_freq.load());
+	usrp_device->set_rx_gain(rx_gain.load());
+	sample_rate = usrp_device->get_rx_rate();
+	center_freq = usrp_device->get_rx_freq();
+	rx_gain = usrp_device->get_rx_gain();
+	master_clock_rate_ = usrp_device->get_master_clock_rate();
 
 	std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
@@ -38,6 +150,9 @@ USRPDevice::USRPDevice(bool& success)
 
 USRPDevice::~USRPDevice()
 {
+	StopWiFiScan();
+	if (wifi_scan_thread_.joinable())
+		wifi_scan_thread_.join();
 	if (recording_running.load())
 		FinishRecording();
 	if (stream_running.load())
@@ -46,6 +161,9 @@ USRPDevice::~USRPDevice()
 
 void USRPDevice::StartStream()
 {
+	std::lock_guard lock(rx_control_mutex_);
+	if (wifi_scanner_.active() || stream_running.load())
+		return;
 	++stream_segment;
 	uhd::stream_cmd_t stream_cmd(uhd::stream_cmd_t::STREAM_MODE_START_CONTINUOUS);
 	stream_cmd.stream_now = true;
@@ -55,11 +173,21 @@ void USRPDevice::StartStream()
 
 void USRPDevice::StopStream()
 {
+	std::lock_guard lock(rx_control_mutex_);
+	if (wifi_scanner_.active())
+		return;
 	if (recording_running.load())
 		FinishRecording();
 	uhd::stream_cmd_t stop_cmd(uhd::stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS);
-	rx_stream->issue_stream_cmd(stop_cmd);
 	stream_running.store(false);
+	try
+	{
+		rx_stream->issue_stream_cmd(stop_cmd);
+	}
+	catch (const std::exception& e)
+	{
+		std::cerr << "[USRP] Failed to stop RX stream: " << e.what() << '\n';
+	}
 }
 
 void USRPDevice::StartRecording(double duration_seconds)
@@ -90,11 +218,11 @@ void USRPDevice::StartRecording(double duration_seconds)
 		return;
 	}
 
-	recording_samples_remaining = static_cast<size_t>(std::max(1.0, std::round(duration_seconds * sample_rate)));
+	recording_samples_remaining = static_cast<size_t>(std::max(1.0, std::round(duration_seconds * sample_rate.load())));
 	std::ofstream metadata_file(last_recording_base_path.string() + ".txt", std::ios::trunc);
-	metadata_file << "Central frequency, Hz: " << center_freq << "\n"
-		<< "Sampling rate, Hz: " << sample_rate << "\n"
-		<< "RX gain, dB: " << rx_gain << "\n"
+	metadata_file << "Central frequency, Hz: " << center_freq.load() << "\n"
+		<< "Sampling rate, Hz: " << sample_rate.load() << "\n"
+		<< "RX gain, dB: " << rx_gain.load() << "\n"
 		<< "Duration, s: " << duration_seconds << "\n"
 		<< "IQ format: interleaved signed 16-bit I/Q (sc16)\n";
 	recording_running.store(true);
@@ -158,88 +286,154 @@ void USRPDevice::GetUSRPData(std::vector<float>& output_data, std::atomic_bool& 
 
 }
 
-void USRPDevice::GetWiFiData(std::vector<float>& output_data, std::atomic_bool& is_data_ready, std::mutex& data_mutex)
+void USRPDevice::GetWiFiData(std::vector<float>&, std::atomic_bool&, std::mutex&)
 {
-	IqQueue processing(32);
-	// поток ниже нужен для обработки FFT из аккумулятора
-	std::jthread processor([&] {
-		try
-		{
-			uint64_t segment = 0, next = 0;
-			IqBlock block;
-			while (processing.pop(block))
-			{
-				if (block.discontinuity || segment != block.segment || next != block.first)
-				{
-					// Сбрасываем аккумулятор. Это немного позже
-				}
+    uint64_t segment = 0;
+    uint64_t revision = 0;
+    uint64_t first = 0;
+    bool gap = true;
+    try
+    {
+        while (stream_running.load())
+        {
+            uhd::rx_metadata_t metadata;
+            size_t count;
+            {
+                // Manual Wi-Fi controls and recv share the same lock. A
+                // scanner holds exclusive ownership through wifi_scanner_.
+                std::lock_guard lock(rx_control_mutex_);
+                if (!stream_running.load() || wifi_scanner_.active())
+                    break;
+                if (segment == 0 || revision != wifi_rx_revision_)
+                {
+                    segment = ++stream_segment;
+                    revision = wifi_rx_revision_;
+                    first = 0;
+                    gap = true;
+                }
+                count = rx_stream->recv(usrpBuffer.data(), usrpBuffer.size(), metadata, 0.05);
+            }
+            const bool overflow = metadata.error_code == uhd::rx_metadata_t::ERROR_CODE_OVERFLOW;
+            const bool error = metadata.error_code != uhd::rx_metadata_t::ERROR_CODE_NONE &&
+                               metadata.error_code != uhd::rx_metadata_t::ERROR_CODE_TIMEOUT;
+            if (overflow) ++rx_overflows;
+            if (metadata.out_of_sequence) ++rx_sequence_errors;
+            if (error && !overflow) ++rx_errors;
+            if (error || metadata.out_of_sequence)
+            {
+                segment = 0;
+                continue;
+            }
+            if (count)
+            {
+                wifi.submit(std::span(usrpBuffer).first(count), first, segment, gap);
+                first += count;
+                gap = false;
+            }
+        }
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << "[USRP] Wi-Fi receive failed: " << e.what() << '\n';
+        stream_running.store(false);
+    }
+}
 
-				segment = block.segment;
-				next = block.first + block.samples.size();
-				// Обработка fft из аккумулятора. Опять же, позже
-			}
+void USRPDevice::WiFiEnable(bool enabled)
+{
+    std::lock_guard lock(rx_control_mutex_);
+    if (!wifi_scanner_.active())
+        wifi.enable(enabled, sample_rate.load());
+}
 
+bool USRPDevice::StartWiFiScan(wifi::Band band)
+{
+    std::lock_guard lock(rx_control_mutex_);
+    if (stream_running.load() || wifi_scanner_.active())
+        return false;
 
-		}
-		catch (const std::exception& e)
-		{
-			std::cout << e.what() << std::endl;
-		}
-		});
+    try
+    {
+        std::vector<wifi::Channel> channels;
+        constexpr auto config = "wifi_scan_channels.txt";
+        if (std::filesystem::exists(config))
+        {
+            std::ifstream input(config);
+            if (!input)
+                throw std::runtime_error("Cannot open wifi_scan_channels.txt");
+            channels = wifi::readScanChannels(input, band);
+        }
+        else
+            channels = wifi::defaultScanChannels(band);
 
-	++stream_segment;
-	uint64_t first = 0;
-	uint64_t last_drops = 0;
-	uint64_t last_overflows = 0;
-	bool gap = true;
+        if (wifi_scan_thread_.joinable())
+            wifi_scan_thread_.join();
+        if (!wifi_scanner_.begin(band, channels.size()))
+            return false;
+        wifi_scan_thread_ = std::jthread([this, plan = std::move(channels)](std::stop_token stop) {
+            GetWiFiData(stop, plan);
+        });
+        return true;
+    }
+    catch (const std::exception& e)
+    {
+        wifi_scanner_.finish(false, e.what());
+        return false;
+    }
+}
 
-	try
-	{
-		while (stream_running.load())
-		{
-			
-			// Принимаем данные и обрабатываем ошибки
-			const size_t count = rx_stream->recv(usrpBuffer.data(), usrpBuffer.size(), md, 0.1);
-			const bool overflow = md.error_code == uhd::rx_metadata_t::ERROR_CODE_OVERFLOW;
-			const bool error = md.error_code != uhd::rx_metadata_t::ERROR_CODE_NONE &&
-				md.error_code != uhd::rx_metadata_t::ERROR_CODE_TIMEOUT;
-			if (overflow) ++rx_overflows;
-			if (md.out_of_sequence) ++rx_sequence_errors;
-			if (error && !overflow) ++rx_errors;
-			if (error || md.out_of_sequence) {
-				++stream_segment; first = 0; gap = true;
-			}
+void USRPDevice::StopWiFiScan()
+{
+    wifi_scan_thread_.request_stop();
+}
 
-			if (count)
-			{
-			//	std::cout << "In Wi-Fi stream \n";
-			//	std::cout << "First sample "<<usrpBuffer[0].real()<< " "<<usrpBuffer[0].imag()<<" \n";
-				const std::span<const std::complex<int16_t>> samples(usrpBuffer.data(), count);
-				wifi.submit(samples, first, stream_segment, gap);
-				// Всё что кидаем в очередь processing - это для обработки типа ФФТ
-				processing.push(samples, first, stream_segment, gap);
-				const auto stats = processing.stats();
-				processing_drops += stats.dropped_samples - last_drops;
-				processing_overflows += stats.overflows - last_overflows;
-				last_drops = stats.dropped_samples;
-				last_overflows = stats.overflows;
-				first += count;
-				gap = false;
-			}
-		}
-	}
-	catch (const std::exception& e)
-	{
-		std::cout << e.what() << std::endl;
-		stream_running.store(false);
-	}
-	processing.close();
-	processor.join();
+void USRPDevice::GetWiFiData(std::stop_token stop, std::span<const wifi::Channel> channels)
+{
+    const double previous_rate = sample_rate.load();
+    const double previous_frequency = center_freq.load();
+    std::string error;
+    try
+    {
+        UhdScanReceiver receiver(*usrp_device, *rx_stream);
+        receiver.stopBurst();
+        if (!stop.stop_requested())
+        {
+            usrp_device->set_rx_rate(wifi::sample_rate_hz);
+            if (std::abs(usrp_device->get_rx_rate() - wifi::sample_rate_hz) > 20)
+                throw std::runtime_error("USRP cannot provide 20 MS/s for Wi-Fi scanning");
+            wifi_scanner_.run(receiver, wifi, channels, stream_segment, stop);
+        }
+    }
+    catch (const std::exception& e)
+    {
+        error = e.what();
+    }
+
+    const auto restore = [&](auto set, auto read, double previous, std::atomic<double>& cache, const char* label) {
+        try
+        {
+            set(previous);
+            cache = read();
+        }
+        catch (const std::exception& e)
+        {
+            if (!error.empty())
+                error += ". ";
+            error += std::string("Could not restore RX ") + label + ": " + e.what();
+            try { cache = read(); } catch (...) {}
+        }
+    };
+    restore([&](double value) { usrp_device->set_rx_rate(value); },
+            [&] { return usrp_device->get_rx_rate(); }, previous_rate, sample_rate, "sample rate");
+    restore([&](double value) { usrp_device->set_rx_freq(value); },
+            [&] { return usrp_device->get_rx_freq(); }, previous_frequency, center_freq, "frequency");
+    wifi_scanner_.finish(stop.stop_requested(), std::move(error));
 }
 
 void USRPDevice::SetFFTSize(size_t fft_size)
 {
-	if (stream_running.load())
+	std::lock_guard lock(rx_control_mutex_);
+	if (stream_running.load() || wifi_scanner_.active())
 		return;
 
 	const size_t min_fft_size = size_t{1} << MIN_FFT_EXPONENT;
@@ -253,59 +447,43 @@ void USRPDevice::SetFFTSize(size_t fft_size)
 	usrpBuffer = std::move(new_usrp_buffer);
 }
 
-void USRPDevice::DemodulateWiFi()
-{
-	if (stream_running.load())
-		StopStream();
-	usrp_device->set_rx_rate(20e6);
-	usrp_device->set_rx_freq(uhd::tune_request_t(2437e6));
-	usrp_device->set_rx_gain(31.0);
-
-	uhd::stream_cmd_t stream_cmd(uhd::stream_cmd_t::STREAM_MODE_START_CONTINUOUS);
-	stream_cmd.stream_now = true;
-	rx_stream->issue_stream_cmd(stream_cmd);
-
-	std::vector<std::complex<int16_t>> rx_buffer(10000);
-	uhd::rx_metadata_t md;
-
-	std::cout << "Reception in sc16 (int16_t) format started..." << std::endl;
-
-	while (true) {
-		// Метод recv автоматически заполнит буфер целыми числами int16_t
-		size_t num_rx_samps = rx_stream->recv(rx_buffer.data(), rx_buffer.size(), md, 3.0);
-
-		if (md.error_code == uhd::rx_metadata_t::ERROR_CODE_TIMEOUT) break;
-		if (md.error_code == uhd::rx_metadata_t::ERROR_CODE_OVERFLOW) continue;
-
-		process_phy_demodulation(rx_buffer);
-	}
-}
-
 double USRPDevice::SetFrequency(const double frequency)
 {
+	std::lock_guard lock(rx_control_mutex_);
+	if (wifi_scanner_.active())
+		return GetFrequency();
 	usrp_device->set_rx_freq(frequency * 1e6);
 	center_freq = usrp_device->get_rx_freq();
-	return center_freq / 1e6;
+	++wifi_rx_revision_;
+	return GetFrequency();
 }
 
 double USRPDevice::SetSamplingRate(const double rate)
 {
+	std::lock_guard lock(rx_control_mutex_);
+	if (wifi_scanner_.active())
+		return GetSamplingRate();
 	usrp_device->set_rx_rate(rate * 1e6);
 	sample_rate = usrp_device->get_rx_rate();
-	return sample_rate / 1e6;
+	++wifi_rx_revision_;
+	return GetSamplingRate();
 }
 
 double USRPDevice::SetRXGain(const double gain)
 {
+	std::lock_guard lock(rx_control_mutex_);
+	if (wifi_scanner_.active())
+		return GetRXGain();
 	usrp_device->set_rx_gain(gain);
 	rx_gain = usrp_device->get_rx_gain();
-	return rx_gain;
+	++wifi_rx_revision_;
+	return GetRXGain();
 }
 
 std::vector<double> USRPDevice::GetAvailableSamplingRates() const
 {
 	std::vector<double> rates_mhz;
-	const double master_clock_rate = usrp_device->get_master_clock_rate();
+	const double master_clock_rate = master_clock_rate_;
 	const int max_decimation = static_cast<int>(master_clock_rate / 1e6);
 
 	std::vector<int> decimation_vector = {1, 2, 3, 4, 5, 10, 20, 40, 60, 200, 1024};

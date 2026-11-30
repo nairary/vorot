@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include <deque>
+#include <future>
 
 #include "USRPDevice.h"
 #include "PlotFunctions.h"
@@ -27,7 +28,7 @@ public:
 	void EspStartStream();
 	void ESPShowRealTimeImage();
 	void CreateUSRPDevice();
-	void GetAndRenderStreamingData();
+	void GetAndRenderStreamingData(bool receive_wifi);
 	void GetAndRenderESPData();
 	void ResetSpectrumAveraging();
 	void UpdateSpectrumAveraging(const std::vector<float>& spectrum, double sampling_rate_hz);
@@ -36,6 +37,7 @@ public:
 	void Run();
 	~Application();
 private:
+	void ShowWiFiScan(const wifi::ScanSnapshot& scan);
 	std::unique_ptr<USRPDevice> usrp_device = nullptr;
 	std::atomic_bool usrp_device_exists = false;
 	std::atomic_bool is_data_ready = false;
@@ -44,6 +46,10 @@ private:
 	std::mutex receiver_mutex;
 	std::mutex texture_mutex;
 	std::vector<std::jthread> app_threads;
+	std::jthread usrp_receive_thread_;
+	std::future<std::string> wifi_csv_export_;
+	std::string wifi_export_status_;
+	int wifi_address_scope_ = 0;
 	std::vector<float> local_data;
 	std::vector<float> temp_data;
 	cv::Mat tmp_image;

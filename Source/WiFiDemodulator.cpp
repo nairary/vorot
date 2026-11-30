@@ -115,6 +115,8 @@ WiFiDemodulator::~WiFiDemodulator()
 void WiFiDemodulator::enable(bool enabled, double rate)
 {
     std::lock_guard lock(mutex_);
+    if (scan_)
+        return;
     state_.enabled = enabled && std::isfinite(rate) && std::abs(rate - wifi::sample_rate_hz) <= 20;
     ++generation_;
     state_.recent.clear();
@@ -125,11 +127,34 @@ void WiFiDemodulator::enable(bool enabled, double rate)
     state_.error = enabled && !state_.enabled ? "Wi-Fi OFDM requires a 20 MS/s RX rate" : "";
 }
 
-void WiFiDemodulator::submit(std::span<const std::complex<int16_t>> samples, uint64_t first, uint64_t segment, bool gap)
+bool WiFiDemodulator::submit(std::span<const wifi::Sc16> samples, uint64_t first, uint64_t segment, bool gap)
 {
     std::lock_guard lock(mutex_);
-    if (state_.enabled)
-        queue_.push(samples, first, segment, gap, generation_);
+    if (scan_ ? scan_->context.segment != segment : !state_.enabled)
+        return false;
+    return queue_.push(samples, first, segment, gap, generation_);
+}
+
+void WiFiDemodulator::beginDwell(const wifi::DwellContext& context)
+{
+    std::lock_guard lock(mutex_);
+    if (scan_)
+        throw std::logic_error("A Wi-Fi dwell is already active");
+    scan_ = std::make_shared<ScanDwell>(ScanDwell{context, {}});
+    ++generation_;
+}
+
+wifi::DwellDecode WiFiDemodulator::finishDwell()
+{
+    std::unique_lock lock(mutex_);
+    if (!scan_)
+        throw std::logic_error("No Wi-Fi dwell is active");
+    queue_.endDwell(scan_->context.segment, generation_);
+    dwell_finished_.wait(lock, [&] { return scan_->finished; });
+    auto result = std::move(scan_->decode);
+    scan_.reset();
+    ++generation_;
+    return result;
 }
 
 WiFiDemodulator::Snapshot WiFiDemodulator::snapshot() const
@@ -148,53 +173,75 @@ void WiFiDemodulator::run()
     IqBlock block;
     while (queue_.pop(block))
     {
+        std::shared_ptr<ScanDwell> scan;
         {
             std::lock_guard lock(mutex_);
-            if (!state_.enabled || block.token != generation_)
+            if (block.token != generation_ || (!state_.enabled && !scan_))
                 continue;
+            scan = scan_;
         }
 
         try
         {
             Snapshot batch;
-            if (block.token != generation || block.segment != segment || block.first != next || block.discontinuity)
+            if (block.end_of_dwell)
             {
-                if (block.token == generation)
-                    for (const auto& packet : packets_)
-                        diagnose(packet, "IQ discontinuity interrupted the packet", batch);
-                detector_.reset(block.first);
-                synchronizer_.reset(block.first);
-                packets_.clear();
-                ++batch.resets;
+                if (scan && generation == block.token && scan->decode.error.empty())
+                    processPart({}, segment, batch, scan.get(), true);
+            }
+            else if (!scan || scan->decode.error.empty())
+            {
+                if (block.token != generation || block.segment != segment || block.first != next || block.discontinuity)
+                {
+                    if (block.token == generation)
+                        for (const auto& packet : packets_)
+                            diagnose(packet, "IQ discontinuity interrupted the packet", batch);
+                    detector_.reset(block.first);
+                    synchronizer_.reset(block.first);
+                    packets_.clear();
+                    ++batch.resets;
+                }
+
+                constexpr size_t chunk_size = 256;
+                const auto samples = std::span<const wifi::Sc16>(block.samples);
+                for (size_t offset = 0; offset < samples.size(); offset += chunk_size)
+                    processPart(samples.subspan(offset, std::min(chunk_size, samples.size() - offset)),
+                                block.segment, batch, scan.get());
+                batch.processed_samples = samples.size();
             }
 
-            constexpr size_t chunk_size = 256;
-            const auto samples = std::span<const std::complex<int16_t>>(block.samples);
-            for (size_t offset = 0; offset < samples.size(); offset += chunk_size)
-                processPart(samples.subspan(offset, std::min(chunk_size, samples.size() - offset)), block.segment, batch);
-            batch.processed_samples = samples.size();
-
             std::lock_guard lock(mutex_);
-            if (generation_ == block.token && state_.enabled)
+            if (generation_ == block.token)
                 publish(batch);
         }
         catch (const std::exception& e)
         {
             std::lock_guard lock(mutex_);
-            if (generation_ == block.token)
+            if (scan)
+                scan->decode.error = e.what();
+            else if (generation_ == block.token)
             {
                 state_.error = e.what();
                 state_.enabled = false;
             }
         }
 
+        if (block.end_of_dwell && scan)
+        {
+            packets_.clear();
+            synchronizer_.reset(0);
+            std::lock_guard lock(mutex_);
+            scan->finished = true;
+            dwell_finished_.notify_one();
+        }
         generation = block.token;
         segment = block.segment;
         next = block.first + block.samples.size();
     }
 }
 
-void WiFiDemodulator::processPart(std::span<const std::complex<int16_t>> samples, uint64_t segment, Snapshot& batch)
+void WiFiDemodulator::processPart(std::span<const wifi::Sc16> samples, uint64_t segment, Snapshot& batch,
+                                  ScanDwell* scan, bool end_of_dwell)
 {
     synchronizer_.append(samples);
     for (auto event : detector_.process(samples))
@@ -202,22 +249,48 @@ void WiFiDemodulator::processPart(std::span<const std::complex<int16_t>> samples
         synchronizer_.candidate(event);
         event.segment = segment;
         batch.recent.push_back(event);
+        if (scan)
+        {
+            ++scan->decode.phy.lstf_candidates;
+            scan->decode.occupied.push_back({event.sample_index, event.sample_index + 160});
+        }
     }
 
-    auto synced = synchronizer_.process(segment, batch.rejected_candidates);
+    auto synced = synchronizer_.process(segment, batch.rejected_candidates, end_of_dwell);
     for (const auto& event : synced)
     {
-        if (!event.lsig_result.valid)
-            continue;
-
         const auto rate = event.lsig_result.rate_mbps;
         const auto length = event.lsig_result.length_bytes;
+        const WifiDataParameters legacy{WifiPhyFormat::LegacyOfdm, rate, length};
+        double lltf_power = 0;
+        if (scan)
+        {
+            auto& decode = scan->decode;
+            ++decode.phy.lltf_confirmed;
+            size_t duration = wifi::legacy_data_start;
+            if (event.lsig_result.valid)
+            {
+                ++decode.phy.valid_lsig;
+                // Mixed-format HT and newer PHYs send the legacy SIGNAL at
+                // 6 Mb/s. A different valid RATE identifies legacy OFDM.
+                if (rate != 6)
+                    ++decode.phy.legacy_ppdus;
+                duration = WifiDataDecoder::sampleCount(legacy).value_or(duration);
+            }
+            decode.occupied.push_back({event.packet_start_index, event.ltf_first_index + duration});
+            const auto training = synchronizer_.samplesFrom(event.ltf_first_index).first(2 * wifi::fft_size);
+            for (const auto x : training)
+                lltf_power += std::norm(x);
+            lltf_power /= training.size();
+        }
+        if (!event.lsig_result.valid)
+            continue;
         // The duration-matched HT-mixed L-SIG uses 6 Mb/s and a length
         // divisible by 3. Legacy packets can also have these fields.
         const bool could_be_ht = rate == 6 && length >= 9 && length % 3 == 0;
         packets_.push_back({event.segment, event.packet_start_index, event.ltf_first_index,
-                            event.total_cfo_hz, length, {WifiPhyFormat::LegacyOfdm, rate, length},
-                            could_be_ht ? PacketStage::IdentifyFormat : PacketStage::Data});
+                            event.total_cfo_hz, length, legacy,
+                            could_be_ht ? PacketStage::IdentifyFormat : PacketStage::Data, false, lltf_power});
     }
     batch.recent_sync.insert(batch.recent_sync.end(), std::make_move_iterator(synced.begin()),
                              std::make_move_iterator(synced.end()));
@@ -225,7 +298,7 @@ void WiFiDemodulator::processPart(std::span<const std::complex<int16_t>> samples
     auto earliest = synchronizer_.endIndex();
     for (auto packet = packets_.begin(); packet != packets_.end();)
     {
-        if (advancePacket(*packet, batch))
+        if (advancePacket(*packet, batch, scan))
             packet = packets_.erase(packet);
         else
         {
@@ -236,7 +309,7 @@ void WiFiDemodulator::processPart(std::span<const std::complex<int16_t>> samples
     synchronizer_.discardBefore(earliest);
 }
 
-bool WiFiDemodulator::advancePacket(PendingPacket& packet, Snapshot& batch)
+bool WiFiDemodulator::advancePacket(PendingPacket& packet, Snapshot& batch, ScanDwell* scan)
 {
     const auto iq = synchronizer_.samplesFrom(packet.ltf_first_index);
     if (packet.stage == PacketStage::IdentifyFormat)
@@ -258,7 +331,15 @@ bool WiFiDemodulator::advancePacket(PendingPacket& packet, Snapshot& batch)
             return false;
         auto sig = htsig_decoder_.decode(iq, packet.cfo);
         if (sig.valid)
+        {
             ++batch.decoded_ht_sig;
+            if (scan)
+            {
+                ++scan->decode.phy.ht_ppdus;
+                if (!sig.supported_siso_ht20)
+                    ++scan->decode.phy.unsupported_ht;
+            }
+        }
         batch.recent_ht.push_back({packet.segment, packet.ltf_first_index, sig});
         if (!sig.supported_siso_ht20)
         {
@@ -295,12 +376,12 @@ bool WiFiDemodulator::advancePacket(PendingPacket& packet, Snapshot& batch)
     if (!decoded.error.empty())
         diagnose(packet, decoded.error, batch);
     else if (!packet.aggregated)
-        parseMpdu(packet, decoded.psdu, batch);
+        parseMpdu(packet, decoded.psdu, 0, batch, scan);
     else
     {
         const auto ampdu = splitHtAmpdu(decoded.psdu);
-        for (const auto mpdu : ampdu.mpdus)
-            parseMpdu(packet, mpdu, batch);
+        for (size_t i = 0; i < ampdu.mpdus.size(); ++i)
+            parseMpdu(packet, ampdu.mpdus[i], i, batch, scan);
         if (!ampdu.error.empty())
             diagnose(packet, ampdu.error, batch);
         else if (ampdu.mpdus.empty())
@@ -310,7 +391,8 @@ bool WiFiDemodulator::advancePacket(PendingPacket& packet, Snapshot& batch)
     return true;
 }
 
-void WiFiDemodulator::parseMpdu(const PendingPacket& packet, std::span<const uint8_t> mpdu, Snapshot& batch)
+void WiFiDemodulator::parseMpdu(const PendingPacket& packet, std::span<const uint8_t> mpdu,
+                                size_t subframe, Snapshot& batch, ScanDwell* scan)
 {
     auto parsed = MacFrameParser::parse(mpdu);
     if (!parsed.frame)
@@ -319,9 +401,20 @@ void WiFiDemodulator::parseMpdu(const PendingPacket& packet, std::span<const uin
         return;
     }
 
+    auto& frame = *parsed.frame;
+    std::optional<wifi::Channel> channel;
+    if (scan)
+    {
+        channel = scan->context.channel;
+        // 6 Mb/s legacy is ambiguous until a legacy MPDU passes FCS.
+        if (packet.data.format == WifiPhyFormat::LegacyOfdm && packet.data.rate_or_mcs == 6)
+            ++scan->decode.phy.legacy_ppdus;
+        scan->decode.mpdus.push_back({packet.sample_index, subframe, packet.data.format, frame.type,
+                                      frame.subtype, frame.transmitter, frame.receiver, packet.lltf_power});
+    }
     ++batch.verified_frames;
     batch.recent_frames.push_back({packet.segment, packet.sample_index, packet.data.format,
-                                   packet.data.rate_or_mcs, std::move(*parsed.frame)});
+                                   packet.data.rate_or_mcs, std::move(frame), channel});
 }
 
 void WiFiDemodulator::publish(Snapshot& batch)

@@ -20,6 +20,7 @@ inline constexpr size_t ht_stf_start = legacy_data_start + 2 * symbol_samples;
 inline constexpr size_t ht_ltf_start = ht_stf_start + symbol_samples;
 inline constexpr size_t ht_data_start = ht_ltf_start + symbol_samples;
 inline constexpr double sample_rate_hz = 20e6;
+inline constexpr double sc16_scale = 32768.0;
 
 using IqSample = std::complex<double>;
 using Spectrum = std::array<IqSample, fft_size>;

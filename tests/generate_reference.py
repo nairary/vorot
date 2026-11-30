@@ -207,6 +207,7 @@ def generate(directory, tools):
         for fault in ("lsig", "crc", "reserved", "illegal_mcs", "bandwidth", "stbc",
                       "ldpc", "ess", "qbpsk", "duration", "htstf"):
             packet(f"ht_{fault}", 2, [first], ht=True, fault=fault)
+        packet("legacy54_ack", 7, [confirmation_mpdu()])
 
 
 if __name__ == "__main__":

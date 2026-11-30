@@ -54,6 +54,8 @@ void showWifiFrames(const WiFiDemodulator::Snapshot& wifi)
         ImGui::TableNextColumn();
         ImGui::Text("%llu / %llu", static_cast<unsigned long long>(packet.segment),
             static_cast<unsigned long long>(packet.sample_index));
+        if (packet.channel && ImGui::IsItemHovered())
+            ImGui::SetTooltip("Wi-Fi channel %u | %u MHz", packet.channel->number, packet.channel->frequency_mhz);
         ImGui::TableNextColumn();
         ImGui::TextUnformatted(legacy ? "Legacy OFDM" : "HT20");
         ImGui::TableNextColumn();
@@ -74,6 +76,218 @@ void showWifiFrames(const WiFiDemodulator::Snapshot& wifi)
         ImGui::Text("%zu", mac.length_bytes);
         ImGui::TableNextColumn();
         ImGui::TextUnformatted("Valid");
+    }
+    ImGui::EndTable();
+}
+
+const char* scanPhase(wifi::ScanPhase phase)
+{
+    switch (phase)
+    {
+    case wifi::ScanPhase::Idle: return "Ready";
+    case wifi::ScanPhase::Tuning: return "Tuning and settling";
+    case wifi::ScanPhase::Receiving: return "Receiving";
+    case wifi::ScanPhase::Decoding: return "Finishing decode";
+    case wifi::ScanPhase::Restoring: return "Restoring manual tuning";
+    case wifi::ScanPhase::Completed: return "Scan finished";
+    case wifi::ScanPhase::Stopped: return "Scan stopped";
+    case wifi::ScanPhase::Failed: return "Scan failed";
+    }
+    return "";
+}
+
+void showScanProgress(const wifi::ScanSnapshot& scan)
+{
+    const auto& progress = scan.progress;
+    if (progress.phase == wifi::ScanPhase::Idle)
+        return;
+
+    ImGui::Text("%s | %s GHz | %zu/%zu channels scanned", scanPhase(progress.phase),
+        wifi::bandName(progress.band).data(), progress.completed_channels, progress.total_channels);
+    if (progress.channel)
+        ImGui::Text("Channel %u | %.3f MHz | %u/%u ms dwell", progress.channel->number,
+            progress.center_mhz, progress.dwell_ms, wifi::WifiScanner::dwell_ms);
+    ImGui::Text("Verified MPDUs: %llu | Unique unicast MACs: %zu",
+        static_cast<unsigned long long>(progress.verified_mpdus), scan.inventory->unique_unicast);
+    ImGui::Text("RX overruns: %llu | Lost IQ: %llu | Decoder drops: %llu samples (%llu overflows)",
+        static_cast<unsigned long long>(progress.reception.overruns),
+        static_cast<unsigned long long>(progress.reception.lost_samples),
+        static_cast<unsigned long long>(progress.reception.queue_drops),
+        static_cast<unsigned long long>(progress.reception.queue_overflows));
+    if (progress.failed_channels || progress.reception.timeouts)
+        ImGui::Text("Channel failures: %zu | RX timeouts: %llu", progress.failed_channels,
+            static_cast<unsigned long long>(progress.reception.timeouts));
+    if (!progress.issue.empty())
+        ImGui::TextWrapped("%s", progress.issue.c_str());
+}
+
+void showScanMacs(const wifi::InventorySnapshot& scan, int& address_scope)
+{
+    ImGui::SeparatorText("Wi-Fi MAC inventory");
+    const char* scopes[]{"Individual", "Broadcast / multicast", "All"};
+    ImGui::Combo("Address scope", &address_scope, scopes, IM_ARRAYSIZE(scopes));
+    if (scan.capacity_reached)
+        ImGui::TextDisabled("Inventory limit reached. Existing addresses continue to update.");
+
+    constexpr auto flags = ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY |
+                           ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg |
+                           ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_Resizable | ImGuiTableFlags_Sortable;
+    if (!ImGui::BeginTable("Wi-Fi inventory", 10, flags, ImVec2(0, 220)))
+        return;
+    ImGui::TableSetupScrollFreeze(1, 1);
+    ImGui::TableSetupColumn("MAC address", ImGuiTableColumnFlags_NoSort);
+    ImGui::TableSetupColumn("Role", ImGuiTableColumnFlags_NoSort);
+    ImGui::TableSetupColumn("Channel", ImGuiTableColumnFlags_DefaultSort);
+    ImGui::TableSetupColumn("Frequency (MHz)", ImGuiTableColumnFlags_NoSort);
+    ImGui::TableSetupColumn("TA count", ImGuiTableColumnFlags_NoSort);
+    ImGui::TableSetupColumn("RA count", ImGuiTableColumnFlags_NoSort);
+    ImGui::TableSetupColumn("Frames", ImGuiTableColumnFlags_PreferSortDescending);
+    ImGui::TableSetupColumn("Max SNR (dB)", ImGuiTableColumnFlags_PreferSortDescending);
+    ImGui::TableSetupColumn("Last seen (UTC)", ImGuiTableColumnFlags_NoSort);
+    ImGui::TableSetupColumn("TX PPDUs by PHY", ImGuiTableColumnFlags_NoSort);
+    ImGui::TableHeadersRow();
+
+    std::vector<const wifi::ScanMacEntry*> rows;
+    rows.reserve(scan.macs.size());
+    for (const auto& entry : scan.macs)
+    {
+        const bool group = wifi::isGroupAddress(entry.address);
+        if (address_scope == 2 || group == (address_scope == 1))
+            rows.push_back(&entry);
+    }
+    if (const auto* sort = ImGui::TableGetSortSpecs(); sort && sort->SpecsCount)
+    {
+        const auto& spec = sort->Specs[0];
+        const bool descending = spec.SortDirection == ImGuiSortDirection_Descending;
+        const auto compare = [descending](auto a, auto b) { return descending ? a > b : a < b; };
+        if (spec.ColumnIndex != 2 || descending)
+        {
+            std::stable_sort(rows.begin(), rows.end(), [&](auto a, auto b) {
+                if (spec.ColumnIndex == 2)
+                    return compare(a->channel.number, b->channel.number);
+                if (spec.ColumnIndex == 6)
+                    return compare(a->frames, b->frames);
+                if (a->snr.maximum && b->snr.maximum)
+                    return compare(a->snr.maximum->db, b->snr.maximum->db);
+                return a->snr.maximum.has_value() && !b->snr.maximum.has_value();
+            });
+        }
+    }
+
+    ImGuiListClipper clipper;
+    clipper.Begin(static_cast<int>(rows.size()));
+    while (clipper.Step())
+    {
+        for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row)
+        {
+            const auto& entry = *rows[row];
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            const auto address = formatMacAddress(entry.address);
+            ImGui::Text("%s%s", address.c_str(), wifi::isGroupAddress(entry.address) ? " (group)" : "");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Last frame: %s / %s", macFrameTypeName(entry.last_type),
+                    macFrameSubtypeName(entry.last_type, entry.last_subtype));
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(entry.role().data());
+            ImGui::TableNextColumn();
+            ImGui::Text("%u", entry.channel.number);
+            ImGui::TableNextColumn();
+            ImGui::Text("%.3f", entry.frequency_mhz);
+            ImGui::TableNextColumn();
+            ImGui::Text("%llu", static_cast<unsigned long long>(entry.ta_count));
+            ImGui::TableNextColumn();
+            ImGui::Text("%llu", static_cast<unsigned long long>(entry.ra_count));
+            ImGui::TableNextColumn();
+            ImGui::Text("%llu", static_cast<unsigned long long>(entry.frames));
+            ImGui::TableNextColumn();
+            if (entry.snr.maximum)
+            {
+                const auto& peak = *entry.snr.maximum;
+                ImGui::Text("%.1f", peak.db);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("%llu measurements | Peak at RX gain %.1f dB, segment %llu",
+                        static_cast<unsigned long long>(entry.snr.measurements), peak.rx_gain_db,
+                        static_cast<unsigned long long>(peak.segment));
+            }
+            else
+                ImGui::TextDisabled("N/A");
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(wifi::formatObservationTime(entry.last_seen).c_str());
+            ImGui::TableNextColumn();
+            ImGui::Text("Legacy %llu / HT %llu", static_cast<unsigned long long>(entry.legacy_count),
+                static_cast<unsigned long long>(entry.ht_count));
+        }
+    }
+    ImGui::EndTable();
+}
+
+void showScanChannels(const wifi::InventorySnapshot& scan)
+{
+    ImGui::SeparatorText("Wi-Fi channel statistics");
+    constexpr auto flags = ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY |
+                           ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV;
+    if (!ImGui::BeginTable("Scanned channels", 8, flags, ImVec2(0, 160)))
+        return;
+    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableSetupColumn("Channel");
+    ImGui::TableSetupColumn("Frequency (MHz)");
+    ImGui::TableSetupColumn("Noise floor (dBFS)");
+    ImGui::TableSetupColumn("Legacy PPDUs");
+    ImGui::TableSetupColumn("HT PPDUs");
+    ImGui::TableSetupColumn("Unknown PPDUs");
+    ImGui::TableSetupColumn("Verified MPDUs");
+    ImGui::TableSetupColumn("Unique MACs");
+    ImGui::TableHeadersRow();
+
+    for (const auto& entry : scan.channels)
+    {
+        const auto& phy = entry.phy;
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::Text("%u", entry.channel.number);
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::BeginTooltip();
+            ImGui::Text("L-STF: %llu | Confirmed L-LTF: %llu | Valid L-SIG: %llu",
+                static_cast<unsigned long long>(phy.lstf_candidates), static_cast<unsigned long long>(phy.lltf_confirmed),
+                static_cast<unsigned long long>(phy.valid_lsig));
+            ImGui::Text("Unattributed SNR measurements: %llu",
+                static_cast<unsigned long long>(entry.unattributed_snr.measurements));
+            if (entry.unattributed_snr.maximum)
+                ImGui::Text("Max unattributed SNR: %.1f dB", entry.unattributed_snr.maximum->db);
+            if (!entry.issue.empty())
+                ImGui::TextUnformatted(entry.issue.c_str());
+            ImGui::EndTooltip();
+        }
+        ImGui::TableNextColumn();
+        ImGui::Text("%.3f", entry.rx.rate_hz > 0 ? entry.rx.frequency_hz / 1e6 : entry.channel.frequency_mhz);
+        ImGui::TableNextColumn();
+        if (const auto dbfs = entry.noise.dbfs())
+        {
+            ImGui::Text("%.1f", *dbfs);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%zu quiet windows | RX gain %.1f dB", entry.noise.quiet_windows, entry.rx.rx_gain_db);
+        }
+        else
+            ImGui::TextDisabled("Insufficient");
+        ImGui::TableNextColumn();
+        ImGui::Text("%llu", static_cast<unsigned long long>(phy.legacy_ppdus));
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%llu verified legacy MPDUs", static_cast<unsigned long long>(phy.legacy_mpdus));
+        ImGui::TableNextColumn();
+        ImGui::Text("%llu", static_cast<unsigned long long>(phy.ht_ppdus));
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%llu unsupported HT PPDUs | %llu verified HT MPDUs",
+                static_cast<unsigned long long>(phy.unsupported_ht), static_cast<unsigned long long>(phy.ht_mpdus));
+        ImGui::TableNextColumn();
+        ImGui::Text("%llu", static_cast<unsigned long long>(phy.unclassified()));
+        ImGui::TableNextColumn();
+        ImGui::Text("%llu", static_cast<unsigned long long>(phy.verifiedMpdus()));
+        ImGui::TableNextColumn();
+        ImGui::Text("%zu", entry.unicast_macs);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%zu group addresses tracked separately", entry.group_macs);
     }
     ImGui::EndTable();
 }
@@ -155,15 +369,74 @@ void Application::ShowPlot()
     ImPlot::ShowDemoWindow(&show_demo_window);
 }
 
+void Application::ShowWiFiScan(const wifi::ScanSnapshot& scan)
+{
+    const bool busy = scan.progress.active || usrp_device->IsStreaming();
+    ImGui::BeginDisabled(busy);
+    if (ImGui::Button("Scan Wi-Fi 2.4 GHz"))
+        usrp_device->StartWiFiScan(wifi::Band::GHz24);
+    ImGui::SameLine();
+    if (ImGui::Button("Scan Wi-Fi 5 GHz"))
+        usrp_device->StartWiFiScan(wifi::Band::GHz5);
+    ImGui::EndDisabled();
+
+    ImGui::BeginDisabled(!scan.progress.active);
+    if (ImGui::Button("Stop Scan"))
+        usrp_device->StopWiFiScan();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(scan.progress.active || scan.inventory->channels.empty());
+    if (ImGui::Button("Clear Results"))
+        usrp_device->ClearWiFiScanResults();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (wifi_csv_export_.valid() && wifi_csv_export_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+        wifi_export_status_ = wifi_csv_export_.get();
+    ImGui::BeginDisabled(wifi_csv_export_.valid() || scan.inventory->channels.empty());
+    if (ImGui::Button("Export CSV"))
+    {
+        wifi_export_status_ = "Exporting Wi-Fi CSV files...";
+        try
+        {
+            wifi_csv_export_ = std::async(std::launch::async, [inventory = scan.inventory] {
+                try
+                {
+                    const auto [macs, channels] = wifi::exportScanCsv("wifi_scans", *inventory);
+                    return "Saved " + macs.string() + " and " + channels.string();
+                }
+                catch (const std::exception& e)
+                {
+                    return std::string("CSV export failed: ") + e.what();
+                }
+            });
+        }
+        catch (const std::exception& e)
+        {
+            wifi_export_status_ = e.what();
+        }
+    }
+    ImGui::EndDisabled();
+    if (!wifi_export_status_.empty())
+        ImGui::TextWrapped("%s", wifi_export_status_.c_str());
+    showScanProgress(scan);
+    if (!scan.inventory->channels.empty())
+    {
+        showScanMacs(*scan.inventory, wifi_address_scope_);
+        showScanChannels(*scan.inventory);
+    }
+}
+
 void Application::ShowUSRPInterface()
 {
+    const bool connected = usrp_device_exists.load();
+    const auto scan = connected ? usrp_device->GetWiFiScanStatus() : wifi::ScanSnapshot{};
     ImGui::Begin("Spectrum Analysis");
     {
         ImGui::Begin("Receiver Parameters");
         // Код для ESP-SDR;
 
 
-        if (!usrp_device_exists.load())
+        if (!connected)
         {
             // Включаем приёмник
             if (ImGui::Button("Turn on receiver"))
@@ -174,6 +447,7 @@ void Application::ShowUSRPInterface()
         else
         {
             ImGui::Text("USRP device connected");
+            ImGui::BeginDisabled(scan.progress.active);
             // Изменяем центральную частоту
             ImGui::SliderScalar("Frequency, MHz", ImGuiDataType_Double, &current_frequency, &frequency_min, &frequency_max, "%.2f");
             //ImGui::InputDouble("USRP Frequency, MHz", &current_frequency);
@@ -270,17 +544,19 @@ void Application::ShowUSRPInterface()
             ImGui::EndDisabled();
             if (usrp_device->IsStreaming())
                 ImGui::TextDisabled("Stop the stream to change the FFT size");
+            ImGui::EndDisabled();
 
         }
 
         ImGui::End();
-        if (usrp_device_exists.load())
+        if (connected)
         {
             // Логика, контролирующая стрим данных
             // wifi часть
             const auto wifi = usrp_device->GetWiFiStatus();
             bool enabled = wifi.enabled;
             const bool supported = std::abs(usrp_device->GetSamplingRate() * 1e6 - 20e6) <= 20;
+            ImGui::BeginDisabled(scan.progress.active);
             ImGui::Checkbox("Turn on Wi-Fi detection", &wifi_receive_mode);
             ImGui::SeparatorText("Wi-Fi reception");
             ImGui::BeginDisabled(!supported);
@@ -291,13 +567,16 @@ void Application::ShowUSRPInterface()
                 ImGui::TextDisabled("DSSS/CCK rates (1, 2, 5.5, 11 Mb/s) are unsupported");
 
 
+            ImGui::EndDisabled();
             if (!usrp_device->IsStreaming())
             {
+                ImGui::BeginDisabled(scan.progress.active);
                 if (ImGui::Button("Start stream"))
                 {
                     usrp_device->StartStream();
-                    app_threads.push_back(std::jthread{ &Application::GetAndRenderStreamingData, this });
+                    usrp_receive_thread_ = std::jthread(&Application::GetAndRenderStreamingData, this, wifi_receive_mode);
                 }
+                ImGui::EndDisabled();
             }
             else
             {
@@ -345,7 +624,8 @@ void Application::ShowUSRPInterface()
                 if (ImGui::Button("Stop stream"))
                 {
                     usrp_device->StopStream();
-                    app_threads.pop_back();
+                    if (usrp_receive_thread_.joinable())
+                        usrp_receive_thread_.join();
                 }
 
                 if (!wifi.recent.empty())
@@ -382,7 +662,8 @@ void Application::ShowUSRPInterface()
                 }
             }
 
-            if (wifi_receive_mode || wifi.enabled || !wifi.recent_frames.empty() || !wifi.error.empty())
+            ShowWiFiScan(scan);
+            if (wifi_receive_mode || scan.progress.active || wifi.enabled || !wifi.recent_frames.empty() || !wifi.error.empty())
                 showWifiFrames(wifi);
         }
     }
@@ -564,11 +845,11 @@ void Application::CreateUSRPDevice()
     return;
 }
 
-void Application::GetAndRenderStreamingData()
+void Application::GetAndRenderStreamingData(bool receive_wifi)
 {
-    if (wifi_receive_mode)
+    if (receive_wifi)
     {
-        std::jthread jth(&USRPDevice::GetWiFiData, usrp_device.get(), std::ref(temp_data), std::ref(is_data_ready), std::ref(receiver_mutex));
+        usrp_device->GetWiFiData(temp_data, is_data_ready, receiver_mutex);
     }
     else
     {
@@ -777,6 +1058,14 @@ void Application::Run()
 
 Application::~Application()
 {
+    if (usrp_device_exists.load())
+    {
+        usrp_device->StopWiFiScan();
+        if (usrp_device->IsStreaming())
+            usrp_device->StopStream();
+    }
+    if (usrp_receive_thread_.joinable())
+        usrp_receive_thread_.join();
 
     // Cleanup
     ImGui_ImplOpenGL3_Shutdown();

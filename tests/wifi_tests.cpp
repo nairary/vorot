@@ -324,7 +324,7 @@ void testPhy(const std::vector<Packet>& packets)
             }
         }
     }
-    CHECK(decoded == 28);
+    CHECK(decoded == 29);
     std::cout << decoded << " PSDUs compared byte for byte across " << packets.size() << " reference PPDUs\n";
 }
 
