@@ -8,12 +8,14 @@ LSigResult LSIGDecoder::decode(std::span<const wifi::IqSample> iq, double total_
     LSigResult result;
     if (iq.size() < wifi::legacy_data_start)
     {
+        result.reason = wifi::Reason::LsigInsufficient;
         result.error = "Need 208 continuous samples from LTF1";
         return result;
     }
     if (!std::isfinite(total_cfo_hz) || !std::isfinite(sample_rate_hz) ||
         std::abs(sample_rate_hz - wifi::sample_rate_hz) > 20)
     {
+        result.reason = wifi::Reason::LsigOther;
         result.error = "Invalid CFO or unsupported sampling rate";
         return result;
     }
@@ -21,6 +23,7 @@ LSigResult LSIGDecoder::decode(std::span<const wifi::IqSample> iq, double total_
     iq = iq.first(wifi::legacy_data_start);
     if (!std::ranges::all_of(iq, [](auto x) { return std::isfinite(x.real()) && std::isfinite(x.imag()); }))
     {
+        result.reason = wifi::Reason::LsigOther;
         result.error = "Non-finite IQ sample";
         return result;
     }
@@ -28,6 +31,7 @@ LSigResult LSIGDecoder::decode(std::span<const wifi::IqSample> iq, double total_
     const auto channel = fft_.legacyChannel(iq, total_cfo_hz, sample_rate_hz);
     if (!wifi::hasChannelEnergy(channel))
     {
+        result.reason = wifi::Reason::LsigOther;
         result.error = "L-LTF channel estimate has zero energy";
         return result;
     }
@@ -35,6 +39,7 @@ LSigResult LSIGDecoder::decode(std::span<const wifi::IqSample> iq, double total_
     const auto correction = wifi::pilotCorrection(signal, channel, wifi::pilotValues(0));
     if (!correction)
     {
+        result.reason = wifi::Reason::LsigOther;
         result.error = "Cannot estimate SIGNAL pilot phase";
         return result;
     }
@@ -67,6 +72,7 @@ LSigResult LSIGDecoder::decode(std::span<const wifi::IqSample> iq, double total_
     const auto rate = std::ranges::find(rates, rate_field, &Rate::field);
     if (rate == std::end(rates))
     {
+        result.reason = wifi::Reason::LsigRate;
         result.error = "Invalid L-SIG RATE";
         return result;
     }
@@ -74,6 +80,7 @@ LSigResult LSIGDecoder::decode(std::span<const wifi::IqSample> iq, double total_
 
     if (result.bits[4] != 0)
     {
+        result.reason = wifi::Reason::LsigReserved;
         result.error = "L-SIG reserved bit is not zero";
         return result;
     }
@@ -85,6 +92,7 @@ LSigResult LSIGDecoder::decode(std::span<const wifi::IqSample> iq, double total_
         parity ^= result.bits[i];
     if (parity != 0)
     {
+        result.reason = wifi::Reason::LsigParity;
         result.error = "L-SIG parity failed";
         return result;
     }

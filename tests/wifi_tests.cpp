@@ -224,6 +224,7 @@ void testMac(const std::filesystem::path& dir, const std::vector<Packet>& packet
     test_case = "bad FCS";
     const auto bad_fcs = MacFrameParser::parse(findPacket(packets, "bad_fcs").psdu);
     CHECK(!bad_fcs.frame && bad_fcs.error == "MAC FCS mismatch");
+    CHECK(bad_fcs.reason == wifi::Reason::FcsInvalid && bad_fcs.fcs == FcsStatus::Failed);
 
     test_case = "malformed HT delimiters";
     auto aggregate = findPacket(packets, "ampdu").psdu;
@@ -233,9 +234,11 @@ void testMac(const std::filesystem::path& dir, const std::vector<Packet>& packet
     CHECK(padding.mpdus.empty() && padding.error.empty());
     const auto truncated = splitHtAmpdu(std::span(aggregate).first(aggregate.size() - 1));
     CHECK(truncated.mpdus.size() == 2 && !truncated.error.empty());
+    CHECK(truncated.reason == wifi::Reason::AmpduTruncated);
     aggregate[2] ^= 1;
     const auto bad = splitHtAmpdu(aggregate);
     CHECK(bad.mpdus.empty() && bad.error == "Invalid HT A-MPDU delimiter");
+    CHECK(bad.reason == wifi::Reason::AmpduDelimiter);
     std::cout << "MAC addresses, optional headers, control layouts, delimiters and FCS checked\n";
 }
 
@@ -449,6 +452,16 @@ void testStream(const std::vector<Packet>& packets)
         first += stream.size();
     }
     CHECK(receiver.snapshot().resets == 1);
+    {
+        using wifi::Reason;
+        const auto phy = receiver.snapshot().phy;
+        for (const auto code : {Reason::LsigParity, Reason::HtCrc, Reason::HtConstellation,
+                                Reason::HtBandwidth, Reason::HtInvalidMcs, Reason::HtUnsupportedMcs,
+                                Reason::HtReserved, Reason::HtStbc, Reason::HtCoding})
+            CHECK(phy.count(code) == 1);
+        CHECK(phy.count(Reason::HtStreams) == 2);
+        CHECK(phy.fcs_failed == 2 && phy.fcs_passed == verified && phy.verifiedMpdus() == verified);
+    }
 
     test_case = "discontinuous IQ";
     const auto& long_frame = findPacket(packets, "legacy6").iq;
@@ -461,6 +474,8 @@ void testStream(const std::vector<Packet>& packets)
     const auto result = waitForSamples(receiver, total);
     CHECK(result.verified_frames == verified && result.resets == 2);
     CHECK(result.recent_diagnostics.back().message == "IQ discontinuity interrupted the packet");
+    CHECK(result.recent_diagnostics.back().reason == wifi::Reason::DataInsufficient &&
+          result.recent_diagnostics.back().discontinuity && result.phy.interrupted_ppdus == 1);
 
     test_case = "bounded verified frame history";
     const auto& ack = findPacket(packets, "legacy9").iq;

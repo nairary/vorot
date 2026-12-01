@@ -30,16 +30,21 @@ public:
     static constexpr size_t min_quiet_windows = 32;
 
     explicit NoisePowerWindows(size_t dwell_samples);
-    void add(uint64_t first, std::span<const Sc16> samples);
+    void reset();
+    void add(uint64_t first, std::span<const Sc16> samples, rx::SignalAccumulator* signal = nullptr,
+             bool discontinuity = false);
     NoiseEstimate estimate(std::span<const SampleInterval> occupied) const;
+    std::optional<double> peakPower() const { return peak_power_; }
 
 private:
     std::vector<double> powers_;
     uint64_t next_sample_ = 0;
     uint64_t window_start_ = 0;
-    double sum_ = 0;
+    uint64_t energy_ = 0;
+    std::optional<double> peak_power_;
 };
 
+std::optional<double> powerDbfs(double power);
 std::optional<double> packetSnr(double total_power, double noise_power);
 
 struct SnrPeak
@@ -75,17 +80,23 @@ struct ScanMacEntry
     std::string_view role() const;
 };
 
-struct ReceptionStatistics
-{
-    uint64_t received = 0;
-    uint64_t overruns = 0;
-    uint64_t lost_samples = 0;
-    uint64_t queue_overflows = 0;
-    uint64_t queue_drops = 0;
-    uint64_t timeouts = 0;
+using ReceptionStatistics = rx::Integrity;
 
-    ReceptionStatistics& operator+=(const ReceptionStatistics& rhs);
+struct MeasurementInterval
+{
+    uint64_t segment = 0;
+    RxSettings settings;
+    double duration_s = 0;
+    ReceptionStatistics reception;
+    rx::SignalQuality signal;
+    NoiseEstimate noise;
+    std::optional<double> peak_window_power;
+    rx::Validity validity;
 };
+
+// Measured digital activity in a 256-sample window, using the L-STF power
+// gate as a reference. This is not a calibrated RF energy detector.
+inline constexpr double activity_threshold = 1e-6;
 
 struct ScanChannelEntry
 {
@@ -95,6 +106,10 @@ struct ScanChannelEntry
     NoiseEstimate noise;
     PhyStatistics phy;
     ReceptionStatistics reception;
+    MeasurementInterval latest;
+    PhyStatistics latest_phy;
+    rx::IntervalCounts intervals;
+    std::vector<PacketDiagnostic> diagnostics;
     size_t unicast_macs = 0;
     size_t group_macs = 0;
     SnrStatistics unattributed_snr;
@@ -108,6 +123,7 @@ struct DwellResult
     DwellDecode decode;
     ReceptionStatistics reception;
     std::string issue;
+    MeasurementInterval measurement;
 };
 
 struct InventorySnapshot

@@ -121,6 +121,7 @@
     <ClCompile Include="Source\WifiDataDecoder.cpp" />
     <ClCompile Include="Source\WifiOfdm.cpp" />
     <ClCompile Include="Source\WifiScanInventory.cpp" />
+    <ClCompile Include="Source\WifiRxMonitor.cpp" />
     <ClCompile Include="Source\WifiScanner.cpp" />
     <ClCompile Include="Source\WiFiDemodulator.cpp" />
   </ItemGroup>
@@ -144,6 +145,9 @@
     <ClInclude Include="Source\WifiOfdm.h" />
     <ClInclude Include="Source\WifiScanTypes.h" />
     <ClInclude Include="Source\WifiScanInventory.h" />
+    <ClInclude Include="Source\WifiRxMonitor.h" />
+    <ClInclude Include="Source\WifiDiagnostics.h" />
+    <ClInclude Include="Source\RxDiagnostics.h" />
     <ClInclude Include="Source\WifiScanner.h" />
     <ClInclude Include="Source\WiFiDemodulator.h" />
   </ItemGroup>

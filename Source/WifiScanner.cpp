@@ -12,7 +12,10 @@ using namespace std::chrono_literals;
 struct Acquisition
 {
     bool complete = false;
-    bool lost_tail = false;
+    bool early_end = false;
+    bool stalled = false;
+    bool pending_loss = false;
+    bool queue_gap = false;
     uint64_t next = 0;
     ReceptionStatistics stats;
 };
@@ -73,7 +76,7 @@ void WifiScanner::publishDwell(ScanProgress& progress, DwellResult dwell)
 }
 
 void WifiScanner::run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::span<const Channel> channels,
-                      uint64_t& segment, std::stop_token stop)
+                      uint64_t& segment, std::stop_token stop, rx::QualitySettings quality)
 {
     auto progress = snapshot().progress;
     std::vector<Sc16> buffer(32768);
@@ -96,24 +99,39 @@ void WifiScanner::run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::spa
         bool decoder_started = false;
         bool cleanup_failed = false;
         std::optional<NoisePowerWindows> noise;
+        rx::SignalAccumulator signal(quality);
+        rx::SegmentContext context{{}, {}, channel.number, {}};
+        std::vector<PacketDiagnostic> receiver_events;
+        const auto report = [&](Reason reason, std::string_view message, bool discontinuity = false) {
+            remember(receiver_events, diagnostic(dwell.context.segment, acquisition.next, context,
+                                                 reason, message, discontinuity));
+        };
+        const auto startGap = [&](std::string_view message) {
+            if (!acquisition.pending_loss)
+            {
+                ++acquisition.stats.discontinuities;
+                report(Reason::IqDiscontinuity, message, true);
+                acquisition.pending_loss = true;
+            }
+        };
 
         try
         {
-            const auto rx = receiver.tune(channel, stop);
+            const auto settings = receiver.tune(channel, stop);
             if (stop.stop_requested())
                 break;
-            if (!std::isfinite(rx.rate_hz) || std::abs(rx.rate_hz - sample_rate_hz) > 20)
+            if (!std::isfinite(settings.rate_hz) || std::abs(settings.rate_hz - sample_rate_hz) > 20)
                 throw std::runtime_error("Actual scan rate must be 20 MS/s");
-            if (!std::isfinite(rx.rx_gain_db) || !std::isfinite(rx.frequency_hz) ||
-                std::abs(rx.frequency_hz - channel.frequencyHz()) > 1e6)
+            if (!std::isfinite(settings.rx_gain_db) || !std::isfinite(settings.frequency_hz) ||
+                std::abs(settings.frequency_hz - channel.frequencyHz()) > 1e6)
                 throw std::runtime_error("Invalid RX gain or tuned center frequency");
 
-            dwell.context.rx = rx;
-            progress.center_mhz = rx.frequency_hz / 1e6;
-            target = static_cast<size_t>(std::llround(rx.rate_hz * dwell_ms / 1000.0));
+            dwell.context.rx = context.settings = settings;
+            progress.center_mhz = settings.frequency_hz / 1e6;
+            target = static_cast<size_t>(std::llround(settings.rate_hz * dwell_ms / 1000.0));
             noise.emplace(target);
             burst_issued = true;
-            dwell.context.acquisition_start = receiver.startBurst(target, rx.rate_hz);
+            dwell.context.acquisition_start = context.start = receiver.startBurst(target, settings.rate_hz);
             decoder.beginDwell(dwell.context);
             decoder_started = true;
             progress.phase = ScanPhase::Receiving;
@@ -122,7 +140,6 @@ void WifiScanner::run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::spa
             auto next_update = std::chrono::steady_clock::now() + 30ms;
             auto stalled_until = std::chrono::steady_clock::now() + 1500ms;
             unsigned consecutive_timeouts = 0;
-            bool gap = true;
             while (!stop.stop_requested() && !acquisition.complete)
             {
                 const size_t request = std::min(buffer.size(), target - static_cast<size_t>(acquisition.next));
@@ -130,20 +147,25 @@ void WifiScanner::run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::spa
                 const auto previous_next = acquisition.next;
                 if (read.count > request)
                     throw std::runtime_error("Invalid receive sample count");
-                if (read.overrun)
-                {
-                    ++acquisition.stats.overruns;
-                    gap = true;
-                }
+                acquisition.stats.observe(read.count, request, read.overrun, read.out_of_sequence,
+                                          read.timeout, read.first_sample.has_value());
+                if (read.out_of_sequence)
+                    startGap("UHD reported out-of-sequence IQ");
+                else if (read.overrun)
+                    startGap("UHD reported an RX overflow");
+                else if (read.count && !read.first_sample)
+                    startGap("IQ without a hardware timestamp cannot be placed in the timed burst");
+
                 if (read.timeout)
                 {
-                    ++acquisition.stats.timeouts;
+                    if (!consecutive_timeouts)
+                        report(Reason::ReceiverTimeout, "Timed UHD receive returned a timeout");
                     ++consecutive_timeouts;
                 }
                 else
                     consecutive_timeouts = 0;
 
-                if (read.count && read.first_sample)
+                if (read.count && read.first_sample && !read.overrun && !read.out_of_sequence)
                 {
                     const int64_t block_first = *read.first_sample;
                     if (block_first < static_cast<int64_t>(target) && block_first >= -static_cast<int64_t>(read.count))
@@ -152,17 +174,28 @@ void WifiScanner::run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::spa
                         const auto end = std::min(block_first + static_cast<int64_t>(read.count), static_cast<int64_t>(target));
                         if (end > begin)
                         {
+                            const auto missing = static_cast<uint64_t>(begin) - acquisition.next;
+                            if (missing)
+                                startGap("Hardware timestamp jumped forward in the timed burst");
+                            else if (acquisition.pending_loss)
+                                ++acquisition.stats.unknown_loss_events;
+                            acquisition.stats.lost_samples += missing;
+                            const bool gap = acquisition.pending_loss;
                             auto samples = std::span<const Sc16>(buffer).subspan(begin - block_first, end - begin);
-                            noise->add(begin, samples);
-                            gap |= static_cast<uint64_t>(begin) != acquisition.next;
-                            if (!decoder.submit(samples, begin, dwell.context.segment, gap))
+                            noise->add(begin, samples, &signal, gap);
+                            const auto submitted = decoder.submitMeasured(samples, begin, dwell.context.segment,
+                                                                         gap || !acquisition.next);
+                            if (submitted == WiFiDemodulator::Submission::Full)
                             {
                                 ++acquisition.stats.queue_overflows;
                                 acquisition.stats.queue_drops += samples.size();
+                                if (!acquisition.queue_gap)
+                                    report(Reason::QueueDrop, "Decoder queue full; received IQ dropped", true);
                             }
+                            acquisition.queue_gap = submitted == WiFiDemodulator::Submission::Full;
                             acquisition.stats.received += samples.size();
                             acquisition.next = end;
-                            gap = false;
+                            acquisition.pending_loss = false;
                         }
                     }
                 }
@@ -173,21 +206,22 @@ void WifiScanner::run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::spa
                 if (read.end_of_burst && !acquisition.complete)
                 {
                     dwell.issue = "UHD burst ended before the expected sample index";
-                    acquisition.lost_tail = true; // Account for the missing tail.
+                    acquisition.early_end = true;
+                    startGap(dwell.issue);
                     break;
                 }
                 if (now >= next_update)
                 {
                     auto live = progress;
-                    live.dwell_ms = static_cast<unsigned>(1000.0 * acquisition.next / rx.rate_hz);
+                    live.dwell_ms = static_cast<unsigned>(1000.0 * acquisition.next / settings.rate_hz);
                     live.reception += acquisition.stats;
-                    live.reception.lost_samples += acquisition.next - acquisition.stats.received;
+                    live.reception.expected += acquisition.next;
                     publish(live);
                     next_update = now + 30ms;
                 }
                 if (!acquisition.complete && (now >= stalled_until || consecutive_timeouts >= 14))
                 {
-                    acquisition.lost_tail = true;
+                    acquisition.stalled = true;
                     dwell.issue = "Timed out receiving the 500 ms IQ burst";
                     break;
                 }
@@ -196,7 +230,10 @@ void WifiScanner::run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::spa
         catch (const std::exception& error)
         {
             if (!stop.stop_requested())
+            {
                 dwell.issue = error.what();
+                report(Reason::ReceiverError, dwell.issue);
+            }
         }
 
         if (burst_issued)
@@ -209,6 +246,7 @@ void WifiScanner::run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::spa
             {
                 cleanup_failed = true;
                 dwell.issue = error.what();
+                report(Reason::ReceiverError, dwell.issue);
             }
         }
 
@@ -217,18 +255,43 @@ void WifiScanner::run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::spa
             progress.phase = ScanPhase::Decoding;
             progress.dwell_ms = acquisition.complete ? dwell_ms :
                 static_cast<unsigned>(1000.0 * acquisition.next / dwell.context.rx.rate_hz);
+            acquisition.stats.expected = acquisition.complete || acquisition.early_end || acquisition.stalled
+                ? target : acquisition.next;
+            if (acquisition.early_end)
+                acquisition.stats.lost_samples += target - acquisition.next;
+            else if (acquisition.pending_loss)
+                ++acquisition.stats.unknown_loss_events;
             auto live = progress;
             live.reception += acquisition.stats;
-            const auto extent = acquisition.complete || acquisition.lost_tail ? target : acquisition.next;
-            acquisition.stats.lost_samples = extent - acquisition.stats.received;
-            live.reception.lost_samples += acquisition.stats.lost_samples;
             publish(live);
-            dwell.decode = decoder.finishDwell();
+            dwell.decode = decoder.finishDwell(acquisition.pending_loss);
             dwell.noise = noise->estimate(dwell.decode.occupied);
+            if (dwell.noise.linear_power)
+                decoder.setDwellNoise(dwell.context.segment, *dwell.noise.linear_power);
+            dwell.measurement.duration_s = acquisition.next / dwell.context.rx.rate_hz;
+            dwell.measurement.peak_window_power = noise->peakPower();
+            for (const auto power : dwell.decode.packet_powers)
+                if (const auto snr = packetSnr(power, dwell.noise.linear_power.value_or(0)))
+                    dwell.decode.phy.snr.add(*snr);
+            for (auto& event : dwell.decode.diagnostics)
+                if (event.power && reasons[static_cast<size_t>(event.reason)].stage != Stage::Lltf)
+                    event.snr_db = packetSnr(*event.power, dwell.noise.linear_power.value_or(0));
             if (!dwell.decode.error.empty())
                 dwell.issue = dwell.decode.error;
         }
+        receiver_events.insert(receiver_events.end(), std::make_move_iterator(dwell.decode.diagnostics.begin()),
+                               std::make_move_iterator(dwell.decode.diagnostics.end()));
+        std::stable_sort(receiver_events.begin(), receiver_events.end(), [](const auto& a, const auto& b) {
+            return a.sample_index < b.sample_index;
+        });
+        if (receiver_events.size() > diagnostic_history_limit)
+            receiver_events.erase(receiver_events.begin(), receiver_events.end() - diagnostic_history_limit);
+        dwell.decode.diagnostics = std::move(receiver_events);
         dwell.reception = acquisition.stats;
+        dwell.measurement.signal = signal.snapshot();
+        dwell.measurement.validity = rx::validity(acquisition.complete && acquisition.stats.received == target
+                && dwell.issue.empty(), acquisition.stats, dwell.measurement.signal,
+            dwell.noise.linear_power.has_value(), dwell.decode.phy.unsupported_ht != 0);
         if (acquisition.complete && dwell.issue.empty())
             ++progress.completed_channels;
         else if (!dwell.issue.empty())

@@ -24,17 +24,17 @@ PhyStatistics& PhyStatistics::operator+=(const PhyStatistics& rhs)
     unsupported_ht += rhs.unsupported_ht;
     legacy_mpdus += rhs.legacy_mpdus;
     ht_mpdus += rhs.ht_mpdus;
-    return *this;
-}
-
-ReceptionStatistics& ReceptionStatistics::operator+=(const ReceptionStatistics& rhs)
-{
-    received += rhs.received;
-    overruns += rhs.overruns;
-    lost_samples += rhs.lost_samples;
-    queue_overflows += rhs.queue_overflows;
-    queue_drops += rhs.queue_drops;
-    timeouts += rhs.timeouts;
+    data_attempts += rhs.data_attempts;
+    psdus += rhs.psdus;
+    fcs_passed += rhs.fcs_passed;
+    fcs_failed += rhs.fcs_failed;
+    interrupted_ppdus += rhs.interrupted_ppdus;
+    cfo += rhs.cfo;
+    snr += rhs.snr;
+    for (size_t i = 0; i < cfo_bins.size(); ++i)
+        cfo_bins[i] += rhs.cfo_bins[i];
+    for (size_t i = 0; i < outcomes.size(); ++i)
+        outcomes[i] += rhs.outcomes[i];
     return *this;
 }
 
@@ -114,14 +114,24 @@ NoisePowerWindows::NoisePowerWindows(size_t dwell_samples)
 {
 }
 
-void NoisePowerWindows::add(uint64_t first, std::span<const Sc16> samples)
+void NoisePowerWindows::reset()
+{
+    std::ranges::fill(powers_, std::numeric_limits<double>::quiet_NaN());
+    next_sample_ = 0;
+    window_start_ = 0;
+    energy_ = 0;
+    peak_power_.reset();
+}
+
+void NoisePowerWindows::add(uint64_t first, std::span<const Sc16> samples, rx::SignalAccumulator* signal,
+                            bool discontinuity)
 {
     const auto block_start = first;
-    if (first != next_sample_)
+    if (discontinuity || first != next_sample_)
     {
         // Drop the incomplete window on each side of an IQ gap.
         window_start_ = (first + window_samples - 1) / window_samples * window_samples;
-        sum_ = 0;
+        energy_ = 0;
     }
     next_sample_ = first + samples.size();
 
@@ -129,29 +139,44 @@ void NoisePowerWindows::add(uint64_t first, std::span<const Sc16> samples)
     {
         if (first < window_start_)
         {
-            first = std::min(next_sample_, window_start_);
+            const auto begin = std::min(next_sample_, window_start_);
+            if (signal)
+                signal->add(samples.subspan(first - block_start, begin - first));
+            first = begin;
             continue;
         }
         const auto end = std::min(next_sample_, window_start_ + window_samples);
-        for (const auto iq : samples.subspan(first - block_start, end - first))
+        const auto slice = samples.subspan(first - block_start, end - first);
+        if (signal)
+            energy_ += signal->add(slice);
+        else
         {
-            const double i = iq.real();
-            const double q = iq.imag();
-            sum_ += i * i + q * q;
+            uint64_t energy = 0;
+            for (const auto iq : slice)
+            {
+                const int i = iq.real(), q = iq.imag();
+                energy += static_cast<uint32_t>(i * i) + static_cast<uint32_t>(q * q);
+            }
+            energy_ += energy;
         }
         first = end;
         if (first == window_start_ + window_samples)
         {
-            powers_[window_start_ / window_samples] = sum_ / (window_samples * sc16_scale * sc16_scale);
+            const double power = energy_ / (window_samples * sc16_scale * sc16_scale);
+            powers_[window_start_ / window_samples] = power;
+            peak_power_ = std::max(peak_power_.value_or(0), power);
             window_start_ = first;
-            sum_ = 0;
+            energy_ = 0;
         }
     }
+    if (signal && first < next_sample_)
+        signal->add(samples.subspan(first - block_start));
 }
 
 NoiseEstimate NoisePowerWindows::estimate(std::span<const SampleInterval> occupied) const
 {
-    std::vector<bool> excluded(powers_.size(), false);
+    const auto windows = std::min<uint64_t>(powers_.size(), next_sample_ / window_samples);
+    std::vector<bool> excluded(windows, false);
     for (auto interval : occupied)
     {
         if (interval.end <= interval.first)
@@ -162,8 +187,8 @@ NoiseEstimate NoisePowerWindows::estimate(std::span<const SampleInterval> occupi
     }
 
     std::vector<double> quiet;
-    quiet.reserve(powers_.size());
-    for (size_t i = 0; i < powers_.size(); ++i)
+    quiet.reserve(windows);
+    for (size_t i = 0; i < windows; ++i)
         if (!excluded[i] && std::isfinite(powers_[i]))
             quiet.push_back(powers_[i]);
 
@@ -171,10 +196,11 @@ NoiseEstimate NoisePowerWindows::estimate(std::span<const SampleInterval> occupi
     result.quiet_windows = quiet.size();
     if (quiet.size() < min_quiet_windows)
         return result;
-    std::ranges::sort(quiet);
     const double rank = 0.10 * (quiet.size() - 1);
     const auto lower = static_cast<size_t>(rank);
-    const double power = std::lerp(quiet[lower], quiet[lower + 1], rank - lower);
+    const auto nth = quiet.begin() + lower;
+    std::nth_element(quiet.begin(), nth, quiet.end());
+    const double power = std::lerp(*nth, *std::min_element(nth + 1, quiet.end()), rank - lower);
     if (power > 0)
         result.linear_power = power;
     return result;
@@ -182,10 +208,15 @@ NoiseEstimate NoisePowerWindows::estimate(std::span<const SampleInterval> occupi
 
 std::optional<double> NoiseEstimate::dbfs() const
 {
-    if (!linear_power || !std::isfinite(*linear_power) || *linear_power <= 0)
+    return powerDbfs(linear_power.value_or(0));
+}
+
+std::optional<double> powerDbfs(double power)
+{
+    if (!std::isfinite(power) || power <= 0)
         return {};
     // Reference power is 1 for normalized complex IQ.
-    return 10 * std::log10(*linear_power);
+    return 10 * std::log10(power);
 }
 
 std::optional<double> packetSnr(double total_power, double noise_power)
@@ -231,6 +262,13 @@ uint64_t ScanInventory::add(DwellResult dwell)
     }
     channel_entry.reception += dwell.reception;
     channel_entry.issue = std::move(dwell.issue);
+    channel_entry.latest = dwell.measurement;
+    channel_entry.latest.segment = context.segment;
+    channel_entry.latest.settings = context.rx;
+    channel_entry.latest.reception = dwell.reception;
+    channel_entry.latest.noise = dwell.noise;
+    channel_entry.intervals.add(dwell.measurement.validity);
+    channel_entry.diagnostics = std::move(dwell.decode.diagnostics);
 
     // A dwell may contain overlapping decode work and A-MPDUs. One physical
     // observation is keyed by segment, PPDU start, and subframe position.
@@ -262,6 +300,8 @@ uint64_t ScanInventory::add(DwellResult dwell)
 
     const double noise = dwell.noise.linear_power.value_or(0);
 
+    dwell.decode.phy.legacy_mpdus = 0;
+    dwell.decode.phy.ht_mpdus = 0;
     for (size_t i = 0; i < mpdus.size();)
     {
         const auto& first = mpdus[i];
@@ -324,6 +364,7 @@ uint64_t ScanInventory::add(DwellResult dwell)
         else if (snr)
             channel_entry.unattributed_snr.add(*snr, context, timestamp);
     }
+    channel_entry.latest_phy = dwell.decode.phy;
     channel_entry.phy += dwell.decode.phy;
     return mpdus.size();
 }
@@ -382,13 +423,54 @@ void writeInventoryCsv(std::ostream& out, const InventorySnapshot& snapshot)
 
 void writeChannelsCsv(std::ostream& out, const InventorySnapshot& snapshot)
 {
+    constexpr struct { const char* name; uint64_t ReceptionStatistics::*field; } iq_columns[]{
+        {"received_iq", &ReceptionStatistics::received}, {"expected_iq", &ReceptionStatistics::expected},
+        {"missing_iq", &ReceptionStatistics::lost_samples}, {"unknown_loss_events", &ReceptionStatistics::unknown_loss_events},
+        {"untimestamped_iq", &ReceptionStatistics::untimestamped_samples}, {"overruns", &ReceptionStatistics::overruns},
+        {"sequence_errors", &ReceptionStatistics::sequence_errors}, {"timeouts", &ReceptionStatistics::timeouts},
+        {"queue_overflows", &ReceptionStatistics::queue_overflows}, {"queue_drops", &ReceptionStatistics::queue_drops},
+        {"discontinuities", &ReceptionStatistics::discontinuities}, {"blocks", &ReceptionStatistics::blocks},
+        {"partial_blocks", &ReceptionStatistics::partial_blocks}
+    };
     out.imbue(std::locale::classic());
     out << std::fixed << std::setprecision(3);
     out << "band,channel,frequency_mhz,rx_gain_db,noise_floor_dbfs,quiet_windows,"
            "lstf_candidates,lltf_confirmed,valid_lsig,legacy_ppdus,ht_ppdus,unsupported_ht_ppdus,unknown_ppdus,"
            "legacy_mpdus,ht_mpdus,verified_mpdus,unique_unicast_macs,group_macs,receiver_overruns,"
            "lost_iq_samples,queue_overflows,queue_dropped_samples,receiver_timeouts,unattributed_snr_measurements,"
-           "max_unattributed_snr_db,max_unattributed_snr_rx_gain_db\n";
+           "max_unattributed_snr_db,max_unattributed_snr_rx_gain_db,"
+           "dwell_segment,dwell_frequency_mhz,dwell_gain_db,dwell_rate_hz,dwell_observed_seconds,"
+           "dwell_complete,dwell_validity_bits,dwell_iq_mean_power,dwell_iq_mean_dbfs,dwell_iq_peak,"
+           "dwell_peak_i,dwell_peak_q,dwell_rms_i,dwell_rms_q,dwell_dc_i,dwell_dc_q,"
+           "dwell_near_full_scale_percent,dwell_near_full_scale_samples,dwell_saturated_samples,"
+           "dwell_full_scale_threshold,dwell_clipping_warning_percent,dwell_peak_window_dbfs,dwell_noise_p10_dbfs,"
+           "dwell_quiet_windows,dwell_lstf_candidates,dwell_verified_mpdus,"
+           "received_iq,expected_iq,unknown_loss_events,untimestamped_iq,sequence_errors,"
+           "discontinuities,blocks,partial_blocks,complete_intervals,partial_intervals,flagged_intervals,"
+           "data_attempts,recovered_psdus,fcs_passed,fcs_failed,fcs_pass_percent,interrupted_ppdus,"
+           "cfo_count,cfo_min_hz,cfo_mean_hz,cfo_max_hz,snr_count,snr_min_db,snr_mean_db,snr_max_db";
+    for (const auto& column : iq_columns)
+        out << ",dwell_" << column.name;
+    for (const auto name : rx::flag_names)
+        out << ",intervals_" << name;
+    for (size_t i = 0; i <= cfo_edges_hz.size(); ++i)
+        out << ",cfo_bin_" << i;
+    for (size_t i = 1; i < std::size(reasons); ++i)
+        out << ",count_" << reasons[i].name;
+    out << '\n';
+
+    const auto value = [&](std::optional<double> number) {
+        out << ',';
+        if (number)
+            out << *number;
+    };
+    const auto distribution = [&](const Distribution& stats) {
+        out << ',' << stats.count;
+        if (stats.count)
+            out << ',' << stats.minimum << ',' << stats.sum / stats.count << ',' << stats.maximum;
+        else
+            out << ",,,";
+    };
     for (const auto& entry : snapshot.channels)
     {
         const auto& phy = entry.phy;
@@ -410,6 +492,53 @@ void writeChannelsCsv(std::ostream& out, const InventorySnapshot& snapshot)
             out << entry.unattributed_snr.maximum->db << ',' << entry.unattributed_snr.maximum->rx_gain_db;
         else
             out << ',';
+        const auto& dwell = entry.latest;
+        const auto& signal = dwell.signal;
+        out << ',' << dwell.segment;
+        if (dwell.settings.rate_hz > 0)
+            out << ',' << dwell.settings.frequency_hz / 1e6 << ',' << dwell.settings.rx_gain_db
+                << ',' << dwell.settings.rate_hz;
+        else
+            out << ",,,";
+        out << ',' << dwell.duration_s << ',' << !dwell.validity.has(rx::Flag::Partial) << ',' << dwell.validity.bits;
+        out << std::scientific << std::setprecision(8);
+        const auto signalValue = [&](double number) {
+            value(signal.samples ? std::optional<double>(number) : std::nullopt);
+        };
+        signalValue(signal.mean_power);
+        value(powerDbfs(signal.mean_power));
+        signalValue(signal.peak_complex);
+        signalValue(signal.peak_i);
+        signalValue(signal.peak_q);
+        signalValue(signal.rms_i);
+        signalValue(signal.rms_q);
+        signalValue(signal.dc_i);
+        signalValue(signal.dc_q);
+        signalValue(signal.nearPercent());
+        out << ',' << signal.near_full_scale << ',' << signal.saturated << ',' << signal.threshold
+            << ',' << signal.warning_percent;
+        value(powerDbfs(dwell.peak_window_power.value_or(0)));
+        value(dwell.noise.dbfs());
+        out << std::fixed << std::setprecision(3);
+        out << ',' << dwell.noise.quiet_windows << ',' << entry.latest_phy.lstf_candidates
+            << ',' << entry.latest_phy.verifiedMpdus() << ',' << rx.received << ',' << rx.expected
+            << ',' << rx.unknown_loss_events << ',' << rx.untimestamped_samples << ',' << rx.sequence_errors
+            << ',' << rx.discontinuities << ',' << rx.blocks << ',' << rx.partial_blocks << ',' << entry.intervals.complete
+            << ',' << entry.intervals.partial << ',' << entry.intervals.flagged << ',' << phy.data_attempts << ',' << phy.psdus
+            << ',' << phy.fcs_passed << ',' << phy.fcs_failed;
+        const auto checks = phy.fcs_passed + phy.fcs_failed;
+        value(checks ? std::optional<double>(100.0 * phy.fcs_passed / checks) : std::nullopt);
+        out << ',' << phy.interrupted_ppdus;
+        distribution(phy.cfo);
+        distribution(phy.snr);
+        for (const auto& column : iq_columns)
+            out << ',' << dwell.reception.*column.field;
+        for (const auto count : entry.intervals.flags)
+            out << ',' << count;
+        for (const auto count : phy.cfo_bins)
+            out << ',' << count;
+        for (size_t i = 1; i < phy.outcomes.size(); ++i)
+            out << ',' << phy.outcomes[i];
         out << '\n';
     }
 }

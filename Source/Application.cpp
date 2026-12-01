@@ -1,6 +1,11 @@
 #include "Application.h"
 
+#include <cinttypes>
+#include <cstdio>
+
 namespace {
+
+void showEventDetails(const wifi::PacketDiagnostic& event);
 
 void showMacAddress(const std::optional<MacAddress>& address)
 {
@@ -54,8 +59,7 @@ void showWifiFrames(const WiFiDemodulator::Snapshot& wifi)
         ImGui::TableNextColumn();
         ImGui::Text("%llu / %llu", static_cast<unsigned long long>(packet.segment),
             static_cast<unsigned long long>(packet.sample_index));
-        if (packet.channel && ImGui::IsItemHovered())
-            ImGui::SetTooltip("Wi-Fi channel %u | %u MHz", packet.channel->number, packet.channel->frequency_mhz);
+        showEventDetails(packet.diagnostic);
         ImGui::TableNextColumn();
         ImGui::TextUnformatted(legacy ? "Legacy OFDM" : "HT20");
         ImGui::TableNextColumn();
@@ -78,6 +82,292 @@ void showWifiFrames(const WiFiDemodulator::Snapshot& wifi)
         ImGui::TextUnformatted("Valid");
     }
     ImGui::EndTable();
+}
+
+void showIntegrity(const wifi::ReceptionStatistics& iq, const rx::IntervalCounts& intervals)
+{
+    ImGui::SeparatorText("RX integrity");
+    ImGui::Text("IQ received / expected  %" PRIu64 " / %" PRIu64, iq.received, iq.expected);
+    ImGui::Text("Known missing samples  %" PRIu64 "    Unknown loss events  %" PRIu64,
+                iq.lost_samples, iq.unknown_loss_events);
+    ImGui::Text("UHD overflows  %" PRIu64 "    Out of sequence  %" PRIu64 "    Timeouts  %" PRIu64,
+                iq.overruns, iq.sequence_errors, iq.timeouts);
+    ImGui::Text("Queue drops  %" PRIu64 " samples (%" PRIu64 " overflows)    IQ discontinuities  %" PRIu64,
+                iq.queue_drops, iq.queue_overflows, iq.discontinuities);
+    ImGui::Text("Blocks  %" PRIu64 " (%" PRIu64 " short)    IQ without timestamps  %" PRIu64,
+                iq.blocks, iq.partial_blocks, iq.untimestamped_samples);
+    ImGui::Text("Intervals  %" PRIu64 " complete, %" PRIu64 " partial, %" PRIu64 " flagged",
+                intervals.complete, intervals.partial, intervals.flagged);
+    if (intervals.flagged && ImGui::TreeNode("Interval flags"))
+    {
+        for (size_t i = 0; i < intervals.flags.size(); ++i)
+            if (intervals.flags[i])
+                ImGui::Text("%s  %" PRIu64, rx::flag_names[i], intervals.flags[i]);
+        ImGui::TreePop();
+    }
+}
+
+void showSignalQuality(const wifi::MeasurementInterval& measured, const wifi::PhyStatistics* dwell_phy)
+{
+    const auto& signal = measured.signal;
+    if (measured.settings.rate_hz > 0)
+        ImGui::Text("Latest interval, segment %" PRIu64 "  |  %.3f s  |  %.3f MHz  |  %.6g MS/s  |  %.1f dB gain",
+                    measured.segment, measured.duration_s, measured.settings.frequency_hz / 1e6,
+                    measured.settings.rate_hz / 1e6, measured.settings.rx_gain_db);
+    const auto& iq = measured.reception;
+    ImGui::Text("Latest IQ  %" PRIu64 " / %" PRIu64 "    Missing  %" PRIu64
+                "    Unknown events  %" PRIu64 "    Queue drops  %" PRIu64,
+                iq.received, iq.expected, iq.lost_samples, iq.unknown_loss_events, iq.queue_drops);
+    ImGui::TextUnformatted(measured.validity.has(rx::Flag::Partial) ? "Partial acquisition" : "Complete acquisition");
+    for (size_t i = 1; i < rx::flag_names.size(); ++i)
+        if (measured.validity.has(static_cast<rx::Flag>(i)))
+        {
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s", rx::flag_names[i]);
+        }
+    if (!signal.samples)
+        ImGui::TextDisabled("No IQ to assess signal quality");
+    else
+    {
+        if (const auto db = wifi::powerDbfs(signal.mean_power))
+            ImGui::Text("Mean complex power  %.2f dBFS-like", *db);
+        else
+            ImGui::TextUnformatted("Mean complex power  -inf dBFS-like");
+        ImGui::Text("Peak  %.4f complex / %.4f I / %.4f Q    RMS I/Q  %.5f / %.5f",
+                    signal.peak_complex, signal.peak_i, signal.peak_q, signal.rms_i, signal.rms_q);
+        ImGui::Text("DC I/Q  %+.6f / %+.6f    Near full scale  %.4f%% (%" PRIu64 ")    Saturated  %" PRIu64,
+                    signal.dc_i, signal.dc_q, signal.nearPercent(), signal.near_full_scale, signal.saturated);
+        if (signal.clippingWarning())
+            ImGui::TextColored(ImVec4(1, .72f, .22f, 1),
+                "Possible digital clipping (%.1f%% full-scale threshold, %.3f%% warning fraction)",
+                100 * signal.threshold, signal.warning_percent);
+    }
+    if (const auto noise = measured.noise.dbfs())
+        ImGui::Text("Noise P10  %.2f dBFS-like (%zu eligible windows)", *noise, measured.noise.quiet_windows);
+    else
+        ImGui::TextDisabled("Noise P10 unavailable (%zu eligible windows)", measured.noise.quiet_windows);
+
+    if (dwell_phy && dwell_phy->lstf_candidates && !dwell_phy->lltf_confirmed)
+        ImGui::TextUnformatted("Latest dwell  L-STF candidates without L-LTF confirmation");
+    else if (!dwell_phy || !dwell_phy->lstf_candidates)
+    {
+        if (!measured.peak_window_power)
+            ImGui::TextDisabled("Insufficient continuous IQ windows for activity assessment");
+        else if (*measured.peak_window_power >= wifi::activity_threshold)
+            ImGui::TextUnformatted(dwell_phy ? "Digital activity above -60 dBFS-like without an L-STF candidate"
+                                             : "Digital activity above -60 dBFS-like in observed windows");
+        else
+            ImGui::TextUnformatted("No digital activity above -60 dBFS-like in observed windows");
+    }
+}
+
+void showEventDetails(const wifi::PacketDiagnostic& event)
+{
+    if (!ImGui::BeginItemTooltip())
+        return;
+    ImGui::TextUnformatted(event.message.c_str());
+    if (event.frequency_hz > 0)
+        ImGui::Text("Ch. %u  %.3f MHz", event.channel, event.frequency_hz / 1e6);
+    if (event.lstf_correlation)
+        ImGui::Text("L-STF correlation  %.3f", *event.lstf_correlation);
+    if (event.lltf_correlation)
+        ImGui::Text("L-LTF correlation  %.3f", *event.lltf_correlation);
+    if (event.cfo_hz)
+        ImGui::Text("Estimated CFO  %+.1f Hz", *event.cfo_hz);
+    if (event.power)
+        ImGui::Text("Normalized packet/candidate power  %.4g", *event.power);
+    if (event.snr_db)
+        ImGui::Text("Estimated packet SNR  %.2f dB", *event.snr_db);
+    if (event.discontinuity)
+        ImGui::TextUnformatted("IQ continuity affected");
+    ImGui::EndTooltip();
+}
+
+void showDiagnosticEvents(std::span<const wifi::PacketDiagnostic> phy, std::span<const wifi::PacketDiagnostic> rx = {})
+{
+    if (phy.empty() && rx.empty())
+        return;
+    ImGui::TextUnformatted("Recent diagnostic events");
+    constexpr auto flags = ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit |
+                           ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable;
+    if (!ImGui::BeginTable("RX diagnostic events", 7, flags, ImVec2(0, 170)))
+        return;
+    ImGui::TableSetupScrollFreeze(0, 1);
+    for (const char* title : {"Stage", "Result", "Ch. / MHz", "Segment / sample", "Approx. UTC", "PHY", "IQ gap"})
+        ImGui::TableSetupColumn(title);
+    ImGui::TableHeadersRow();
+
+    size_t i = phy.size(), j = rx.size();
+    while (i || j)
+    {
+        const auto& event = i && (!j || phy[i - 1].timestamp >= rx[j - 1].timestamp) ? phy[--i] : rx[--j];
+        const auto info = wifi::reasons[static_cast<size_t>(event.reason)];
+        ImGui::TableNextRow();
+        if (ImGui::TableNextColumn())
+            ImGui::TextUnformatted(wifi::stageName(info.stage));
+        if (ImGui::TableNextColumn())
+        {
+            ImGui::TextUnformatted(info.name);
+            showEventDetails(event);
+        }
+        if (ImGui::TableNextColumn())
+        {
+            if (event.channel)
+                ImGui::Text("%u / %.3f", event.channel, event.frequency_hz / 1e6);
+            else if (event.frequency_hz > 0)
+                ImGui::Text("%.3f", event.frequency_hz / 1e6);
+            else
+                ImGui::TextDisabled("-");
+        }
+        if (ImGui::TableNextColumn())
+            ImGui::Text("%" PRIu64 " / %" PRIu64, event.segment, event.sample_index);
+        if (ImGui::TableNextColumn())
+        {
+            if (event.timestamp == wifi::ObservationTime{})
+                ImGui::TextDisabled("-");
+            else
+                ImGui::TextUnformatted(wifi::formatObservationTime(event.timestamp).c_str());
+        }
+        if (ImGui::TableNextColumn())
+            ImGui::TextUnformatted(!event.phy ? "-" :
+                *event.phy == WifiPhyFormat::LegacyOfdm ? "Legacy OFDM" : "HT-mixed");
+        if (ImGui::TableNextColumn())
+            ImGui::TextUnformatted(event.discontinuity ? "Yes" : "-");
+    }
+    ImGui::EndTable();
+}
+
+void showPhyStatistics(const wifi::PhyStatistics& phy)
+{
+    using wifi::Stage;
+    ImGui::Text("Synchronized PPDUs  %" PRIu64 "    Legacy  %" PRIu64 "    HT-mixed  %" PRIu64 "    Unclassified  %" PRIu64,
+                phy.lltf_confirmed, phy.legacy_ppdus, phy.ht_ppdus, phy.unclassified());
+    ImGui::Text("L-STF candidates  %" PRIu64 "    Rejected before confirmation  %" PRIu64
+                "    PPDUs interrupted by IQ gap  %" PRIu64, phy.lstf_candidates,
+                phy.failures(Stage::Lltf) + phy.count(wifi::Reason::LltfDuplicate), phy.interrupted_ppdus);
+    if (ImGui::BeginTable("RX PHY stages", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV))
+    {
+        for (const char* column : {"Stage", "Success", "Failure", "Unsupported"})
+            ImGui::TableSetupColumn(column);
+        ImGui::TableHeadersRow();
+        const auto row = [](const char* stage, uint64_t passed, uint64_t failed, std::optional<uint64_t> unsupported = {}) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(stage);
+            ImGui::TableNextColumn();
+            ImGui::Text("%" PRIu64, passed);
+            ImGui::TableNextColumn();
+            ImGui::Text("%" PRIu64, failed);
+            ImGui::TableNextColumn();
+            if (unsupported)
+                ImGui::Text("%" PRIu64, *unsupported);
+            else
+                ImGui::TextDisabled("-");
+        };
+        row("L-STF / L-LTF", phy.lltf_confirmed, phy.failures(Stage::Lltf));
+        row("L-SIG", phy.valid_lsig, phy.failures(Stage::LSig));
+        row("HT-SIG", phy.ht_ppdus - phy.unsupported_ht, phy.failures(Stage::HtSig), phy.unsupported_ht);
+        row("DATA", phy.psdus, phy.failures(Stage::Data));
+        row("MAC FCS", phy.fcs_passed, phy.fcs_failed);
+        ImGui::EndTable();
+    }
+    ImGui::Text("DATA attempts  %" PRIu64 "    Recovered PSDUs  %" PRIu64 "    Verified MPDUs  %" PRIu64,
+                phy.data_attempts, phy.psdus, phy.verifiedMpdus());
+    if (const auto checked = phy.fcs_passed + phy.fcs_failed)
+        ImGui::Text("FCS pass rate  %.2f%% (%" PRIu64 " / %" PRIu64 " completed checks)",
+                    100.0 * phy.fcs_passed / checked, phy.fcs_passed, checked);
+    if (phy.cfo.count && ImGui::TreeNode("CFO distribution"))
+    {
+        ImGui::Text("Min / mean / max  %.1f / %.1f / %.1f Hz  (%" PRIu64 " measurements)",
+                    phy.cfo.minimum, phy.cfo.sum / phy.cfo.count, phy.cfo.maximum, phy.cfo.count);
+        const auto& edges = wifi::cfo_edges_hz;
+        const auto& bins = phy.cfo_bins;
+        ImGui::Text("< %d Hz   %" PRIu64, edges.front(), bins.front());
+        for (size_t i = 1; i < edges.size(); ++i)
+            ImGui::Text("[%d, %d) Hz   %" PRIu64, edges[i - 1], edges[i], bins[i]);
+        ImGui::Text(">= %d Hz   %" PRIu64, edges.back(), bins.back());
+        ImGui::TreePop();
+    }
+    if (ImGui::TreeNode("PHY result codes"))
+    {
+        for (size_t i = 1; i < phy.outcomes.size(); ++i)
+        {
+            const auto code = static_cast<wifi::Reason>(i);
+            if (phy.count(code) && code != wifi::Reason::MpduVerified)
+                ImGui::Text("%s  %" PRIu64, wifi::reasons[i].name, phy.count(code));
+        }
+        ImGui::TreePop();
+    }
+}
+
+void showWifiDiagnostics(USRPDevice& device, const wifi::ScanSnapshot& scan,
+                         const WiFiDemodulator::Snapshot& decoder, int& selection)
+{
+    if (!ImGui::CollapsingHeader("Wi-Fi RX Diagnostics"))
+        return;
+
+    auto knobs = device.GetWiFiQualitySettings();
+    float threshold = static_cast<float>(100 * knobs.near_full_scale);
+    float warning = static_cast<float>(knobs.warning_percent);
+    bool changed = ImGui::SliderFloat("Near-full-scale threshold", &threshold, 1, 100, "%.1f%%");
+    changed |= ImGui::SliderFloat("Clipping warning fraction", &warning, 0, 100, "%.3f%%",
+                                  ImGuiSliderFlags_Logarithmic);
+    if (changed)
+        device.SetWiFiQualitySettings({threshold / 100.0, warning});
+
+    const wifi::ScanChannelEntry* selected = nullptr;
+    if (scan.inventory && selection != 0 && (selection > 0 || device.GetRxState() != rx::State::WiFiReceiving))
+        for (const auto& entry : scan.inventory->channels)
+            if (static_cast<int>(entry.channel.number) == selection ||
+                (selection < 0 && (!selected || entry.segment > selected->segment)))
+                selected = &entry;
+
+    char scope[80];
+    if (selected)
+        std::snprintf(scope, sizeof scope, "Scan channel %u%s", selected->channel.number,
+                      selection < 0 ? " (following scan)" : "");
+    else
+        std::snprintf(scope, sizeof scope, "%s", selection < 0 ? "Follow reception" : "Continuous Wi-Fi");
+    if (ImGui::BeginCombo("Diagnostic scope", scope))
+    {
+        if (ImGui::Selectable("Follow reception", selection < 0)) selection = -1;
+        if (ImGui::Selectable("Continuous Wi-Fi", selection == 0)) selection = 0;
+        if (scan.inventory)
+            for (const auto& entry : scan.inventory->channels)
+            {
+                const int channel = static_cast<int>(entry.channel.number);
+                char label[32];
+                std::snprintf(label, sizeof label, "Scan channel %d", channel);
+                if (ImGui::Selectable(label, selection == channel)) selection = channel;
+            }
+        ImGui::EndCombo();
+    }
+
+    wifi::ContinuousRxSnapshot continuous;
+    if (!selected)
+        continuous = device.GetWiFiRxDiagnostics();
+    const auto& phy = selected ? selected->phy : decoder.phy;
+    showIntegrity(selected ? selected->reception : continuous.reception,
+                  selected ? selected->intervals : continuous.intervals);
+    ImGui::SeparatorText("Signal quality");
+    if (selected)
+        showSignalQuality(selected->latest, &selected->latest_phy);
+    else if (continuous.latest)
+        showSignalQuality(*continuous.latest, nullptr);
+    else
+        ImGui::TextDisabled("Waiting for a Wi-Fi acquisition interval");
+    if (phy.snr.count)
+        ImGui::Text("Packet SNR min / mean / max  %.2f / %.2f / %.2f dB  (%" PRIu64 " estimates)",
+                    phy.snr.minimum, phy.snr.sum / phy.snr.count, phy.snr.maximum, phy.snr.count);
+    else
+        ImGui::TextDisabled("Packet SNR unavailable");
+    ImGui::TextDisabled("Synchronized PPDUs without an SNR estimate  %" PRIu64, phy.lltf_confirmed - phy.snr.count);
+    ImGui::SeparatorText("PHY decoding");
+    showPhyStatistics(phy);
+    if (selected)
+        showDiagnosticEvents(selected->diagnostics);
+    else
+        showDiagnosticEvents(decoder.recent_diagnostics, continuous.diagnostics);
 }
 
 const char* scanPhase(wifi::ScanPhase phase)
@@ -690,6 +980,7 @@ void Application::ShowUSRPInterface()
             }
 
             ShowWiFiScan(scan);
+            showWifiDiagnostics(*usrp_device, scan, wifi, wifi_diagnostic_channel_);
             if (wifi_receive_mode || scan.progress.active || wifi.enabled || !wifi.recent_frames.empty() || !wifi.error.empty())
                 showWifiFrames(wifi);
         }

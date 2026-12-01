@@ -1,5 +1,7 @@
 #pragma once
 
+#include "WifiDiagnostics.h"
+
 #include "WifiOfdm.h"
 
 #include <cstdint>
@@ -21,6 +23,7 @@ struct HtSigResult
     bool short_gi = false;
     std::array<uint8_t, 48> bits{};
     std::string error;
+    wifi::Reason reason = wifi::Reason::None;
 };
 
 struct HtSigEvent

@@ -38,7 +38,7 @@ void LLTFSynchronizer::candidate(const LStfEvent& event)
     pending_.push_back(event);
 }
 
-std::vector<LLTFSyncEvent> LLTFSynchronizer::process(uint64_t segment, uint64_t& rejected, bool end_of_dwell)
+std::vector<LLTFSyncEvent> LLTFSynchronizer::process(uint64_t segment, std::vector<LLTFRejection>& rejected, bool end_of_dwell)
 {
     std::vector<LLTFSyncEvent> result;
     while (!pending_.empty())
@@ -50,13 +50,16 @@ std::vector<LLTFSyncEvent> LLTFSynchronizer::process(uint64_t segment, uint64_t&
         {
             if (!end_of_dwell)
                 break;
-            if (endIndex() < begin + wifi::legacy_data_start)
+            // At a boundary, a complete L-LTF can still be confirmed
+            // when the remaining samples are too short for L-SIG.
+            constexpr size_t training = 2 * wifi::fft_size;
+            if (endIndex() < begin + training)
             {
                 pending_.pop_front();
-                ++rejected;
+                rejected.push_back({event, wifi::Reason::LltfInsufficient, {}});
                 continue;
             }
-            end = endIndex() - wifi::legacy_data_start + 1;
+            end = std::min(end, endIndex() - training + 1);
         }
 
         pending_.pop_front();
@@ -74,11 +77,14 @@ std::vector<LLTFSyncEvent> LLTFSynchronizer::process(uint64_t segment, uint64_t&
         }
         if (best < 0.55)
         {
-            ++rejected;
+            rejected.push_back({event, wifi::Reason::LltfRejected, best});
             continue;
         }
         if (last_ltf_ == best_index)
+        {
+            rejected.push_back({event, wifi::Reason::LltfDuplicate, best});
             continue;
+        }
         last_ltf_ = best_index;
 
         const auto window = samplesFrom(best_index);
@@ -90,7 +96,7 @@ std::vector<LLTFSyncEvent> LLTFSynchronizer::process(uint64_t segment, uint64_t&
         const double fine = std::arg(repeat) * wifi::sample_rate_hz / (tau * 64);
         const double cfo = event.cfo_hz + fine;
         result.push_back({segment, event.sample_index, best_index, best_index - ltf_offset, best,
-                          event.cfo_hz, fine, cfo, lsig_decoder_.decode(window, cfo)});
+                          event.cfo_hz, fine, cfo, lsig_decoder_.decode(window, cfo), event.correlation});
     }
     return result;
 }

@@ -17,6 +17,7 @@ struct ScanRead
     bool end_of_burst = false;
     bool overrun = false;
     bool timeout = false;
+    bool out_of_sequence = false;
 };
 
 class ScanReceiver
@@ -61,7 +62,7 @@ public:
 
     bool begin(Band band, size_t channels);
     void run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::span<const Channel> channels,
-             uint64_t& segment, std::stop_token stop);
+             uint64_t& segment, std::stop_token stop, rx::QualitySettings quality = {});
     // The device owner calls finish after restoring the pre-scan tuning.
     void finish(bool stopped, std::string error = {});
     bool active() const;
