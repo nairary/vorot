@@ -28,11 +28,10 @@ public:
 	void EspStartStream();
 	void ESPShowRealTimeImage();
 	void CreateUSRPDevice();
-	void GetAndRenderStreamingData(bool receive_wifi);
 	void GetAndRenderESPData();
 	void ResetSpectrumAveraging();
 	void UpdateSpectrumAveraging(const std::vector<float>& spectrum, double sampling_rate_hz);
-	const std::vector<float>& GetSpectrumForPlot() const;
+	const std::vector<float>& GetSpectrumForPlot(const std::vector<float>& spectrum) const;
 	GLuint CreateTextureFromCVMat(cv::Mat& texture, const int hor, const int ver);
 	void Run();
 	~Application();
@@ -46,7 +45,9 @@ private:
 	std::mutex receiver_mutex;
 	std::mutex texture_mutex;
 	std::vector<std::jthread> app_threads;
-	std::jthread usrp_receive_thread_;
+	std::jthread usrp_connect_thread_;
+	std::atomic_bool usrp_connecting_ = false;
+	std::vector<float> usrp_spectrum_;
 	std::future<std::string> wifi_csv_export_;
 	std::string wifi_export_status_;
 	int wifi_address_scope_ = 0;

@@ -19,6 +19,12 @@ public:
     void process(std::span<const std::complex<int16_t>> samples, Consumer consume) {
         while (!samples.empty()) 
         {
+            if (pending_.empty() && samples.size() >= size_)
+            {
+                consume(samples.first(size_));
+                samples = samples.subspan(size_);
+                continue;
+            }
             const size_t count = std::min<size_t>(size_ - pending_.size(), samples.size());
 
             pending_.insert(pending_.end(), samples.begin(), samples.begin() + count);

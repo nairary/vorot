@@ -157,6 +157,16 @@ wifi::DwellDecode WiFiDemodulator::finishDwell()
     return result;
 }
 
+void WiFiDemodulator::discardPendingIq()
+{
+    std::lock_guard lock(mutex_);
+    if (!scan_)
+    {
+        ++generation_;
+        queue_.discardPending();
+    }
+}
+
 WiFiDemodulator::Snapshot WiFiDemodulator::snapshot() const
 {
     std::lock_guard lock(mutex_);
