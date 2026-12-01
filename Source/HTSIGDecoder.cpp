@@ -77,12 +77,14 @@ HtSigResult HtSigDecoder::decode(std::span<const wifi::IqSample> iq, double cfo)
     HtSigResult result;
     if (iq.size() < wifi::ht_stf_start || !std::isfinite(cfo))
     {
+        result.reason = iq.size() < wifi::ht_stf_start ? wifi::Reason::HtInsufficient : wifi::Reason::HtOther;
         result.error = "Need 368 continuous samples and finite CFO";
         return result;
     }
     iq = iq.first(wifi::ht_stf_start);
     if (!std::ranges::all_of(iq, [](auto x) { return std::isfinite(x.real()) && std::isfinite(x.imag()); }))
     {
+        result.reason = wifi::Reason::HtOther;
         result.error = "Non-finite IQ";
         return result;
     }
@@ -90,6 +92,7 @@ HtSigResult HtSigDecoder::decode(std::span<const wifi::IqSample> iq, double cfo)
     const auto channel = fft_.legacyChannel(iq, cfo);
     if (!wifi::hasChannelEnergy(channel))
     {
+        result.reason = wifi::Reason::HtOther;
         result.error = "No channel estimate";
         return result;
     }
@@ -100,6 +103,7 @@ HtSigResult HtSigDecoder::decode(std::span<const wifi::IqSample> iq, double cfo)
         const auto signal = readSignalSymbol(fft_, iq, cfo, channel, symbol);
         if (signal.axis != OfdmSignalAxis::Quadrature)
         {
+            result.reason = wifi::Reason::HtConstellation;
             result.error = "Expected Q-BPSK on both HT-SIG symbols";
             return result;
         }
@@ -109,11 +113,13 @@ HtSigResult HtSigDecoder::decode(std::span<const wifi::IqSample> iq, double cfo)
 
     if (!crcOk(result.bits))
     {
+        result.reason = wifi::Reason::HtCrc;
         result.error = "HT-SIG CRC-8 failed";
         return result;
     }
     if (result.bits[26] != 1)
     {
+        result.reason = wifi::Reason::HtReserved;
         result.error = "HT-SIG reserved bit must be 1";
         return result;
     }
@@ -137,20 +143,36 @@ HtSigResult HtSigDecoder::decode(std::span<const wifi::IqSample> iq, double cfo)
 
     if (result.mcs > 76 || (result.mcs == 32 && !result.cbw40))
     {
+        result.reason = wifi::Reason::HtInvalidMcs;
         result.error = "Invalid HT-SIG MCS for signaled bandwidth";
         return result;
     }
     result.valid = true;
     if (result.cbw40)
+    {
         result.error = "HT40 bandwidth is unsupported";
+        result.reason = wifi::Reason::HtBandwidth;
+    }
     else if (result.mcs > 7)
+    {
         result.error = "HT MIMO / multi-stream MCS is unsupported";
+        result.reason = wifi::Reason::HtUnsupportedMcs;
+    }
     else if (result.stbc)
+    {
         result.error = "HT STBC is unsupported";
+        result.reason = wifi::Reason::HtStbc;
+    }
     else if (result.ldpc)
+    {
         result.error = "HT LDPC is unsupported";
+        result.reason = wifi::Reason::HtCoding;
+    }
     else if (result.extension_streams)
+    {
         result.error = "HT extension spatial streams are unsupported";
+        result.reason = wifi::Reason::HtStreams;
+    }
     else
         result.supported_siso_ht20 = true;
     return result;

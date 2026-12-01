@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MacFrameParser.h"
+#include "WifiDiagnostics.h"
 
 #include <chrono>
 #include <complex>
@@ -10,7 +11,8 @@ enum class WifiPhyFormat;
 namespace wifi {
 
 using Sc16 = std::complex<int16_t>;
-using ObservationTime = std::chrono::system_clock::time_point;
+using ObservationTime = rx::ObservationTime;
+using RxSettings = rx::Settings;
 
 enum class Band { GHz24, GHz5 };
 
@@ -24,35 +26,12 @@ struct Channel
     bool operator==(const Channel&) const = default;
 };
 
-struct RxSettings
-{
-    double frequency_hz = 0;
-    double rate_hz = 0;
-    double rx_gain_db = 0;
-};
-
 struct DwellContext
 {
     Channel channel;
     uint64_t segment;
     RxSettings rx;
     ObservationTime acquisition_start;
-};
-
-struct PhyStatistics
-{
-    uint64_t lstf_candidates = 0;
-    uint64_t lltf_confirmed = 0;
-    uint64_t valid_lsig = 0;
-    uint64_t legacy_ppdus = 0;
-    uint64_t ht_ppdus = 0;
-    uint64_t unsupported_ht = 0;
-    uint64_t legacy_mpdus = 0;
-    uint64_t ht_mpdus = 0;
-
-    uint64_t unclassified() const { return lltf_confirmed - legacy_ppdus - ht_ppdus; }
-    uint64_t verifiedMpdus() const { return legacy_mpdus + ht_mpdus; }
-    PhyStatistics& operator+=(const PhyStatistics& rhs);
 };
 
 struct SampleInterval
@@ -76,6 +55,8 @@ struct DwellDecode
     PhyStatistics phy;
     std::vector<SampleInterval> occupied;
     std::vector<VerifiedMpdu> mpdus;
+    std::vector<double> packet_powers;
+    std::vector<PacketDiagnostic> diagnostics;
     std::string error;
 };
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "WifiDiagnostics.h"
+
 #include "WifiOfdm.h"
 
 #include <cstdint>
@@ -20,6 +22,7 @@ struct WifiDataResult
 {
     std::vector<uint8_t> psdu;
     std::string_view error;
+    wifi::Reason reason = wifi::Reason::None;
 };
 
 class WifiDataDecoder

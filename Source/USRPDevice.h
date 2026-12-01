@@ -23,6 +23,7 @@
 #include "RxLifecycle.h"
 #include "RxStream.h"
 #include "WiFiDemodulator.h"
+#include "WifiRxMonitor.h"
 #include "WifiScanner.h"
 
 //#include "spectrumAnalyzer.h"
@@ -63,6 +64,9 @@
 		// Всё что касается wifi
 		void WiFiEnable(bool enabled);
 		WiFiDemodulator::Snapshot GetWiFiStatus() const { return wifi.snapshot(); }
+		wifi::ContinuousRxSnapshot GetWiFiRxDiagnostics() const;
+		rx::QualitySettings GetWiFiQualitySettings() const;
+		void SetWiFiQualitySettings(rx::QualitySettings settings);
 		bool StartWiFiScan(wifi::Band band);
 		void StopWiFiScan();
 		wifi::ScanSnapshot GetWiFiScanStatus() const { return wifi_scanner_.snapshot(); }
@@ -83,7 +87,7 @@
 		bool cleanup_pending_ = false;
 		bool CanAdjustRx() const;
 		void QuiesceRx();
-		rx::Read ReceiveContinuous(std::span<wifi::Sc16> samples, uint64_t& revision, std::stop_token stop);
+		rx::Read ReceiveContinuous(std::span<wifi::Sc16> samples, std::optional<uint64_t>& revision, std::stop_token stop);
 		void GetUSRPData(std::stop_token stop, rx::Statistics& stats);
 		void GetWiFiData(std::stop_token stop, rx::Statistics& stats);
 		void GetWiFiData(std::stop_token stop, std::span<const wifi::Channel> channels, rx::Statistics& stats);
@@ -101,5 +105,8 @@
 
 		WiFiDemodulator wifi;
 		wifi::WifiScanner wifi_scanner_;
+		mutable std::mutex wifi_rx_mutex_;
+		wifi::ContinuousRxSnapshot wifi_rx_diagnostics_;
+		rx::QualitySettings wifi_quality_settings_;
 		rx::Lifecycle rx_lifecycle_;
 	};

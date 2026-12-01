@@ -1,5 +1,7 @@
 #pragma once
 
+#include "WifiDiagnostics.h"
+
 #include "WifiOfdm.h"
 
 #include <cstdint>
@@ -14,6 +16,7 @@ struct LSigResult
     double pilot_phase_rad = 0;
     std::string channel_parameters;
     std::string error;
+    wifi::Reason reason = wifi::Reason::None;
 };
 
 class LSIGDecoder

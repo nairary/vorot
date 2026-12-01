@@ -2,6 +2,7 @@
 #include "RxLifecycle.h"
 #include "RxStream.h"
 #include "WiFiDemodulator.h"
+#include "WifiRxMonitor.h"
 #include "WifiScanner.h"
 
 #include <array>
@@ -200,21 +201,35 @@ void runSpectrum(rx::Lifecycle& lifecycle, MockStreamer& stream, RealTimeFFT& ff
     CHECK(frames >= 2 && stats.fft_blocks == frames && stats.samples >= fft_size * frames);
 }
 
-void runWiFi(rx::Lifecycle& lifecycle, MockStreamer& stream)
+void runWiFi(rx::Lifecycle& lifecycle, MockStreamer& stream, WiFiDemodulator& decoder, uint64_t& segment)
 {
     std::atomic_bool entered = false;
+    wifi::ContinuousRxSnapshot diagnostics;
     CHECK(lifecycle.start(State::WiFiReceiving, [&](std::stop_token stop) {
         stream.start();
+        const wifi::WifiRxMonitor::Clock::time_point now{};
+        wifi::WifiRxMonitor monitor(decoder, segment, {}, now);
         std::array<Sc16, fft_size> iq;
-        CHECK(stream.spectrum(iq).count > 0);
+        auto read = stream.spectrum(iq);
+        CHECK(read.count > 0);
+        read.settings = {2437e6, 20e6, 30};
+        read.first_sample = 0;
+        CHECK(monitor.ingest(read, iq, now + 500ms));
+        diagnostics = monitor.snapshot();
         entered.store(true);
         waitFor([&] { return stop.stop_requested(); });
-    }, [&] { stream.quiesce(); }));
+    }, [&] {
+        decoder.discardPendingIq();
+        stream.quiesce();
+    }));
 
     waitFor([&] { return entered.load(); });
     CHECK(!lifecycle.start(State::SpectrumReceiving, [](std::stop_token) {}, [] {}));
     lifecycle.stopAndJoin();
     CHECK(lifecycle.error().empty() && lifecycle.state() == State::Idle);
+    CHECK(diagnostics.latest->segment == segment && diagnostics.intervals.complete == 1);
+    CHECK(diagnostics.reception.received == 5 && diagnostics.reception.partial_blocks == 1);
+    CHECK(diagnostics.reception.overruns == 0 && diagnostics.reception.sequence_errors == 0);
 }
 
 void runScan(rx::Lifecycle& lifecycle, MockStreamer& stream, ScanRadio::Outcome outcome)
@@ -257,16 +272,23 @@ void testSwitches()
         MockStreamer stream;
         RealTimeFFT fft(fft_size);
         rx::Lifecycle lifecycle;
+        WiFiDemodulator decoder;
+        uint64_t segment = 0;
+        decoder.enable(true, 20e6);
         runSpectrum(lifecycle, stream, fft);  // Startup -> Spectrum
-        runWiFi(lifecycle, stream);           // Spectrum -> Stop -> Wi-Fi
+        runWiFi(lifecycle, stream, decoder, segment);
         runSpectrum(lifecycle, stream, fft);  // Wi-Fi -> Stop -> Spectrum
-        CHECK(stream.starts == 3 && stream.stops == 3 && stream.discarded == 18 && stream.deferred_errors == 3);
+        runWiFi(lifecycle, stream, decoder, segment);
+        CHECK(segment == 2 && stream.starts == 4 && stream.stops == 4 &&
+              stream.discarded == 24 && stream.deferred_errors == 4);
     }
     {
         MockStreamer stream;
         RealTimeFFT fft(fft_size);
         rx::Lifecycle lifecycle;
-        runWiFi(lifecycle, stream);           // Startup -> Wi-Fi
+        WiFiDemodulator decoder;
+        uint64_t segment = 0;
+        runWiFi(lifecycle, stream, decoder, segment); // Startup -> Wi-Fi
         runSpectrum(lifecycle, stream, fft);
     }
     MockStreamer stream;
@@ -317,6 +339,55 @@ void testSpectrum()
     }, stats);
     CHECK(which == std::size(script) && stats.fft_blocks == 1);
     CHECK(stats.timeouts == 2 && stats.overflows == 1 && stats.sequence_errors == 1);
+}
+
+void testContinuity()
+{
+    rx::Integrity iq;
+    rx::Continuity timeline;
+    constexpr size_t request = 64;
+    const auto accept = [&](size_t count, std::optional<int64_t> tick) {
+        Read read{};
+        read.count = count;
+        read.first_sample = tick;
+        return timeline.observe(read, request, iq);
+    };
+    CHECK(!accept(64, 800));
+    CHECK(!accept(16, 864));
+    CHECK(!timeline.observe(timeout(), request, iq));
+    CHECK(!accept(64, 880));
+    CHECK(iq.received == 144 && iq.expected == 144 && iq.partial_blocks == 1 && iq.timeouts == 1);
+
+    Read overflow{};
+    overflow.error = Error::Overflow;
+    CHECK(timeline.observe(overflow, request, iq));
+    CHECK(accept(8, 960));
+    CHECK(iq.overruns == 1 && iq.sequence_errors == 0 && iq.lost_samples == 16 && iq.expected == 168);
+    CHECK(iq.discontinuities == 1 && iq.unknown_loss_events == 0);
+
+    overflow.out_of_sequence = true;
+    CHECK(timeline.observe(overflow, request, iq));
+    CHECK(accept(16, std::nullopt));
+    CHECK(!accept(64, 1100));
+    CHECK(iq.overruns == 1 && iq.sequence_errors == 1 && iq.discontinuities == 2);
+    CHECK(iq.unknown_loss_events == 1 && iq.untimestamped_samples == 16 && iq.lost_samples == 16);
+    CHECK(accept(16, 1200));
+    CHECK(accept(16, 1190));
+    CHECK(iq.lost_samples == 52 && iq.unknown_loss_events == 2 && iq.discontinuities == 4);
+    CHECK(!accept(16, 1216) && iq.lost_samples == 52);
+
+    CHECK(timeline.observe(overflow, request, iq));
+    timeline.finish(iq);
+    CHECK(iq.unknown_loss_events == 3 && iq.expected == iq.received + iq.lost_samples);
+    rx::Continuity new_stream;
+    rx::Integrity anchored;
+    overflow.first_sample = 300;
+    CHECK(new_stream.observe(overflow, request, anchored));
+    Read resumed{};
+    resumed.count = request;
+    resumed.first_sample = 400;
+    CHECK(new_stream.observe(resumed, request, anchored));
+    CHECK(anchored.lost_samples == 100 && anchored.discontinuities == 1 && anchored.unknown_loss_events == 0);
 }
 
 void testRecovery()
@@ -390,6 +461,7 @@ int main(int argc, char** argv)
         if (suite == "switches") testSwitches();
         else if (suite == "spectrum") testSpectrum();
         else if (suite == "recovery") testRecovery();
+        else if (suite == "continuity") testContinuity();
         else CHECK(false);
     }
     catch (const std::exception& e)

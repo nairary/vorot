@@ -1,10 +1,12 @@
 #include "WiFiDemodulator.h"
+#include "WifiRxMonitor.h"
 #include "WifiScanner.h"
 
 #include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 
@@ -100,6 +102,37 @@ void testPower()
     closeTo(*packetSnr(0.0015, 0.001), 10 * std::log10(0.5));
     CHECK(!packetSnr(0.001, 0.001) && !packetSnr(0, 0.001) && !packetSnr(0.001, 0));
     CHECK(!packetSnr(std::numeric_limits<double>::infinity(), 0.001));
+
+    rx::SignalAccumulator accumulator({0.95, 50.0});
+    const Sc16 clean[]{{100, -200}, {-300, 400}};
+    accumulator.add(clean);
+    auto quality = accumulator.snapshot();
+    CHECK(quality.samples == 2 && !quality.clippingWarning() && !quality.near_full_scale && !quality.saturated);
+    closeTo(quality.dc_i, -100 / sc16_scale);
+    closeTo(quality.dc_q, 100 / sc16_scale);
+    closeTo(quality.mean_power, 150'000 / (sc16_scale * sc16_scale));
+    closeTo(quality.peak_i, 300 / sc16_scale);
+    closeTo(quality.peak_q, 400 / sc16_scale);
+    closeTo(quality.peak_complex, 500 / sc16_scale);
+    closeTo(quality.rms_i, std::sqrt(50'000.0) / sc16_scale);
+    closeTo(quality.rms_q, std::sqrt(100'000.0) / sc16_scale);
+    const Sc16 near[]{{31'128, -31'128}, {31'129, 31'129}};
+    accumulator.add(near);
+    quality = accumulator.snapshot();
+    CHECK(quality.near_full_scale == 1 && quality.saturated == 0 && !quality.clippingWarning());
+    closeTo(quality.nearPercent(), 25);
+    const Sc16 rails[]{{-32'768, -32'768}, {32'767, 0}};
+    accumulator.add(rails);
+    quality = accumulator.snapshot();
+    CHECK(quality.saturated == 2 && quality.near_full_scale == 3 && quality.clippingWarning());
+    closeTo(quality.peak_complex, std::sqrt(2.0));
+
+    NoisePowerWindows gapped(window * 3);
+    rx::SignalAccumulator all;
+    gapped.add(0, std::span(signal).first(window / 2), &all);
+    // An explicit gap invalidates the split window even with adjacent host offsets.
+    gapped.add(window / 2, std::span(signal).subspan(window / 2, 3 * window), &all, true);
+    CHECK(gapped.estimate({}).quiet_windows == 2 && all.snapshot().samples == 3 * window + window / 2);
 }
 
 const ScanMacEntry& macEntry(const InventorySnapshot& snapshot, unsigned channel, const MacAddress& mac)
@@ -119,7 +152,11 @@ void testInventory()
     first.context = {ch6, 11, {ch6.frequencyHz(), 20e6, 31}, start};
     first.noise = {0.001, 200};
     first.reception.received = 100'000;
-    first.decode.phy = {8, 6, 5, 4, 1, 0};
+    first.decode.phy.lstf_candidates = 8;
+    first.decode.phy.lltf_confirmed = 6;
+    first.decode.phy.valid_lsig = 5;
+    first.decode.phy.legacy_ppdus = 4;
+    first.decode.phy.ht_ppdus = 1;
     const auto legacy = WifiPhyFormat::LegacyOfdm;
     const auto ht = WifiPhyFormat::HtMixed;
     first.decode.mpdus = {
@@ -157,7 +194,11 @@ void testInventory()
     later.context = {ch6, 12, {ch6.frequencyHz(), 20e6, 27}, start + 5s};
     later.noise = {0.002, 400};
     later.reception.received = 200'000;
-    later.decode.phy = {2, 2, 2, 1, 1, 0};
+    later.decode.phy.lstf_candidates = 2;
+    later.decode.phy.lltf_confirmed = 2;
+    later.decode.phy.valid_lsig = 2;
+    later.decode.phy.legacy_ppdus = 1;
+    later.decode.phy.ht_ppdus = 1;
     later.decode.mpdus = {
         {1000, 0, legacy, MacFrameType::Data, 0, a, b, 2.002},
         // Conflicting TAs in one PPDU leave its single SNR measurement unattributed.
@@ -186,6 +227,14 @@ void testInventory()
     CHECK(mac_csv.str().find("02:00:00:00:00:01,TA/RA,2.4,6,2437.000,6,3,8,30.000,3,2023-11-14T22:13:25Z,3,1,0") !=
           std::string::npos);
     CHECK(channels_csv.str().find("5,36,5180.000,10.000,,0") != std::string::npos);
+    std::istringstream csv(channels_csv.str());
+    std::string header, row;
+    CHECK(std::getline(csv, header));
+    CHECK(header.find("dwell_near_full_scale_percent") != std::string::npos);
+    CHECK(header.find("count_ht_crc") != std::string::npos);
+    const auto columns = std::ranges::count(header, ',');
+    while (std::getline(csv, row))
+        CHECK(std::ranges::count(row, ',') == columns);
 }
 
 class MockRadio final : public ScanReceiver
@@ -211,7 +260,7 @@ public:
         simulated_time += 3s;
         if (current_ == Mode::LockFailure)
             throw std::runtime_error("RX LO did not lock");
-        return {channel.frequencyHz(), 20e6, 28};
+        return {channel.frequencyHz(), 20e6, current_ == Mode::Impaired ? 31.0 : 28.0};
     }
 
     ObservationTime startBurst(size_t samples, double rate_hz) override
@@ -233,13 +282,17 @@ public:
             return {0, std::nullopt, false, false, true};
         if (current_ == Mode::Impaired)
         {
-            std::ranges::fill(buffer, Sc16{8, 8});
+            std::mt19937 signs(reads_);
+            for (auto& sample : buffer)
+                sample = Sc16{static_cast<int16_t>(signs() & 1 ? 32767 : -32768),
+                              static_cast<int16_t>(signs() & 1 ? 32767 : -32768)};
             switch (reads_)
             {
             case 1: return {128, -128};                        // Transitional data
             case 2: return {512, 0};
             case 3: return {512, 0};                           // Duplicate samples
             case 4: return {0, std::nullopt, false, true};      // UHD overrun
+            case 5: return {0, std::nullopt, false, true, false, true}; // Sequence metadata uses OVERFLOW too.
             default: return {256, 9'999'744, true};            // A gap before the end of the burst
             }
         }
@@ -326,11 +379,26 @@ void testAcquisition(const std::filesystem::path& dir)
                                                        "tune 52", "start 52", "stop 52", "tune 40", "start 40", "stop 40"});
     CHECK(result.progress.completed_channels == 2 && result.progress.failed_channels == 2);
     CHECK(result.progress.reception.received == 10'000'768 && result.progress.reception.overruns == 1);
-    CHECK(result.progress.reception.lost_samples == 19'999'232 && result.progress.reception.timeouts == 14);
+    CHECK(result.progress.reception.lost_samples == 9'999'232 && result.progress.reception.timeouts == 14);
+    CHECK(result.progress.reception.expected == 30'000'000 && result.progress.reception.sequence_errors == 1);
     CHECK(result.inventory->channels.size() == plan.size());
     CHECK(result.inventory->channels[0].issue == "RX LO did not lock");
     CHECK(result.inventory->channels[2].noise.linear_power);
     CHECK(result.inventory->channels[3].noise.quiet_windows == 2);
+    const auto& quiet = result.inventory->channels[2];
+    const auto& impaired = result.inventory->channels[3];
+    CHECK(quiet.latest.signal.samples == 10'000'000 && !quiet.latest.signal.clippingWarning());
+    CHECK(!quiet.latest.validity.has(rx::Flag::Partial) && quiet.latest.settings.rx_gain_db == 28);
+    closeTo(quiet.latest.duration_s, 0.5);
+    CHECK(impaired.latest.signal.samples == 768 && impaired.latest.signal.saturated == 768);
+    CHECK(impaired.latest.validity.has(rx::Flag::Partial) && impaired.latest.validity.has(rx::Flag::PossibleClipping));
+    CHECK(impaired.latest.validity.has(rx::Flag::Discontinuity) && impaired.latest.settings.rx_gain_db == 31);
+    CHECK(impaired.latest.reception.discontinuities == 1 && impaired.latest.reception.unknown_loss_events == 0);
+    CHECK(std::ranges::any_of(impaired.diagnostics, [](const auto& event) {
+        return event.reason == Reason::IqDiscontinuity && event.channel == 52 && event.frequency_hz == 5260e6;
+    }));
+    CHECK(result.inventory->channels[1].latest.validity.has(rx::Flag::Timeout));
+    CHECK(result.inventory->channels[1].latest.reception.lost_samples == 0);
 
     std::stop_source cancel;
     MockRadio interrupted;
@@ -346,6 +414,8 @@ void testAcquisition(const std::filesystem::path& dir)
     CHECK(interrupted.tuned.size() == 1 && interrupted.stopped == 1 && partial.progress.reception.lost_samples == 0);
     CHECK(partial.progress.verified_mpdus == 1 && partial.inventory->unique_unicast == 1);
     CHECK(partial.inventory->channels[2].unattributed_snr.measurements == 1);
+    CHECK(partial.inventory->channels[2].latest_phy.snr.count == 1);
+    CHECK(partial.inventory->channels[2].intervals.complete == 1 && partial.inventory->channels[2].intervals.partial == 1);
     CHECK(scanner.clear() && scanner.snapshot().inventory->channels.empty());
 
     MockRadio unsafe;
@@ -370,7 +440,7 @@ void testDecoder(const std::filesystem::path& dir)
     CHECK(small_queue.stats().dropped_samples == 1 && small_queue.stats().overflows == 1);
     IqBlock block;
     CHECK(small_queue.pop(block) && !block.end_of_dwell && block.segment == 61);
-    CHECK(small_queue.pop(block) && block.end_of_dwell && block.segment == 61);
+    CHECK(small_queue.pop(block) && block.end_of_dwell && block.segment == 61 && block.discontinuity);
     CHECK(small_queue.push(std::span(&sample, 1), 0, 62));
     CHECK(!small_queue.push(std::span(&sample, 1), 1, 62));
     small_queue.discardPending();
@@ -416,6 +486,17 @@ void testDecoder(const std::filesystem::path& dir)
     CHECK(observed.phy.lltf_confirmed == 7 && observed.phy.valid_lsig == 7 && observed.phy.lstf_candidates >= 7);
     CHECK(observed.phy.legacy_ppdus == 2 && observed.phy.ht_ppdus == 2);
     CHECK(observed.phy.unsupported_ht == 1 && observed.phy.unclassified() == 3);
+    CHECK(observed.phy.data_attempts == 5 && observed.phy.psdus == 3); // Includes a PSDU with bad FCS.
+    CHECK(observed.phy.verifiedMpdus() == 4 && observed.phy.fcs_passed == 4 && observed.phy.fcs_failed == 1);
+    CHECK(observed.phy.count(Reason::HtCrc) == 1 && observed.phy.count(Reason::HtUnsupportedMcs) == 1);
+    CHECK(observed.phy.count(Reason::HtStreams) == 1 && observed.phy.cfo.count == observed.phy.lltf_confirmed);
+    CHECK(observed.packet_powers.size() == observed.phy.lltf_confirmed);
+    CHECK(std::ranges::any_of(observed.diagnostics, [&](const auto& event) {
+        return event.reason == Reason::FcsInvalid && event.segment == context.segment && event.channel == 6 &&
+               event.frequency_hz == context.rx.frequency_hz && event.timestamp > context.acquisition_start &&
+               event.lstf_correlation && event.lltf_correlation && event.cfo_hz && event.power &&
+               event.phy == WifiPhyFormat::LegacyOfdm && !event.discontinuity;
+    }));
     CHECK(observed.mpdus.size() == 4 && observed.mpdus[0].ppdu_start == legacy_start);
     CHECK(observed.mpdus[1].ppdu_start == ampdu_start && observed.mpdus[3].ppdu_start == ampdu_start);
     double expected_power = 0;
@@ -435,6 +516,124 @@ void testDecoder(const std::filesystem::path& dir)
     const auto live = decoder.snapshot();
     CHECK(live.recent_frames.size() == 5 && live.recent_frames[3].channel == ch6);
     CHECK(live.recent_frames.back().segment == 72 && live.recent_frames.back().channel == ch44);
+
+    decoder.beginDwell({ch44, 73, {ch44.frequencyHz(), 20e6, 30}, start + 2s});
+    CHECK(decoder.submit(std::span(last_ack).first(320), 0, 73, true));
+    const auto truncated = decoder.finishDwell(true);
+    CHECK(truncated.phy.lltf_confirmed == 1 && truncated.phy.count(Reason::LsigInsufficient) == 1);
+    CHECK(truncated.phy.interrupted_ppdus == 1 && truncated.mpdus.empty());
+    CHECK(truncated.diagnostics.back().discontinuity);
+}
+
+void testContinuous(const std::filesystem::path& dir)
+{
+    WiFiDemodulator decoder(64);
+    decoder.enable(true, 20e6);
+    uint64_t segment = 90;
+    const WifiRxMonitor::Clock::time_point now{};
+    WifiRxMonitor monitor(decoder, segment, {}, now);
+    rx::Read read{};
+    read.settings = {2437e6, 20e6, 28};
+    read.first_sample = 0;
+    const std::vector<Sc16> quiet(9'216, Sc16{8, -8});
+    read.count = quiet.size();
+    CHECK(monitor.ingest(read, quiet, now + 500ms));
+    const auto& quiet_report = *monitor.snapshot().latest;
+    CHECK(quiet_report.noise.quiet_windows == 36 && quiet_report.noise.linear_power);
+    CHECK((!quiet_report.validity.has(rx::Flag::Partial) && quiet_report.signal.samples == quiet.size()));
+
+    const auto packet = fixture(dir, "legacy9");
+    read.first_sample = quiet.size();
+    read.count = packet.size();
+    CHECK(!monitor.ingest(read, packet, now + 501ms));
+    const auto await = [&](auto predicate) {
+        const auto limit = std::chrono::steady_clock::now() + 5s;
+        auto snapshot = decoder.snapshot();
+        while (!predicate(snapshot))
+        {
+            CHECK(std::chrono::steady_clock::now() < limit);
+            std::this_thread::sleep_for(1ms);
+            snapshot = decoder.snapshot();
+        }
+        return snapshot;
+    };
+    const auto decoded = await([](const auto& snapshot) { return snapshot.phy.verifiedMpdus() == 1; });
+    CHECK(decoded.phy.snr.count == 1 && decoded.phy.fcs_passed == 1);
+    CHECK(decoded.recent_frames.back().diagnostic.channel == 6 && decoded.recent_frames.back().diagnostic.snr_db);
+    CHECK(decoded.recent_frames.back().diagnostic.phy == WifiPhyFormat::LegacyOfdm);
+
+    const auto long_packet = fixture(dir, "legacy6");
+    read.first_sample = *read.first_sample + read.count;
+    read.count = 760;
+    CHECK(!monitor.ingest(read, long_packet, now + 502ms));
+    rx::Read overflow{};
+    overflow.settings = read.settings;
+    overflow.error = rx::Error::Overflow;
+    CHECK(!monitor.ingest(overflow, quiet, now + 503ms));
+    const auto interrupted = await([](const auto& snapshot) { return snapshot.phy.interrupted_ppdus == 1; });
+    CHECK(interrupted.phy.verifiedMpdus() == 1 && interrupted.phy.count(Reason::DataInsufficient) == 1);
+    CHECK(interrupted.recent_diagnostics.back().discontinuity &&
+          interrupted.recent_diagnostics.back().segment == 91);
+
+    read.first_sample = *read.first_sample + read.count + 1024;
+    read.count = quiet.size();
+    CHECK(monitor.ingest(read, quiet, now + 1000ms));
+    const auto& latest = *monitor.snapshot().latest;
+    CHECK(latest.validity.has(rx::Flag::Discontinuity) && latest.segment == 92);
+    CHECK(latest.reception.lost_samples == 1024 && latest.reception.unknown_loss_events == 0 &&
+          latest.reception.discontinuities == 1 && latest.reception.overruns == 1);
+    CHECK(latest.reception.partial_blocks == 1 && latest.reception.expected == latest.reception.received + 1024);
+    CHECK(monitor.snapshot().intervals.complete == 1 && monitor.snapshot().intervals.partial == 1);
+
+    const std::vector<Sc16> clipped(256, Sc16{-32768, 0});
+    read.settings = {5260e6, 20e6, 40};
+    read.first_sample = 10;
+    read.count = clipped.size();
+    read.settings_changed = true;
+    CHECK(!monitor.ingest(read, clipped, now + 1010ms));
+    CHECK(monitor.finish(now + 1011ms));
+    const auto& retuned = *monitor.snapshot().latest;
+    CHECK(retuned.segment == 93 && retuned.settings.frequency_hz == 5260e6 && retuned.settings.rx_gain_db == 40);
+    CHECK(retuned.reception.lost_samples == 0 && retuned.signal.samples == 256 && retuned.signal.saturated == 256);
+    CHECK(retuned.validity.has(rx::Flag::SettingsChanged) && retuned.validity.has(rx::Flag::PossibleClipping));
+    CHECK(monitor.snapshot().diagnostics.back().reason == Reason::SettingsChanged);
+    CHECK(monitor.snapshot().diagnostics.back().channel == 52);
+}
+
+void benchmarkPower()
+{
+    constexpr size_t count = 10'000'000, block = 32768, trials = 11;
+    std::vector<Sc16> iq(count);
+    std::mt19937 random(470);
+    std::uniform_int_distribution<int> value(-1000, 1000);
+    for (auto& sample : iq)
+        sample = {static_cast<int16_t>(value(random)), static_cast<int16_t>(value(random))};
+
+    const auto measure = [&](bool with_signal) {
+        std::array<double, trials> times;
+        NoisePowerWindows windows(count);
+        for (auto& ms : times)
+        {
+            rx::SignalAccumulator accumulator;
+            windows.reset();
+            const auto begin = std::chrono::steady_clock::now();
+            for (size_t first = 0; first < iq.size(); first += block)
+                windows.add(first, std::span(iq).subspan(first, std::min(block, count - first)),
+                            with_signal ? &accumulator : nullptr);
+            const auto floor = windows.estimate({});
+            const auto quality = accumulator.snapshot();
+            ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+            CHECK(floor.linear_power);
+            if (with_signal)
+                CHECK(quality.samples == count && quality.mean_power > 0);
+        }
+        std::ranges::sort(times);
+        return times[trials / 2];
+    };
+    const auto baseline = measure(false);
+    const auto diagnostics = measure(true);
+    std::cout << "Median ms per 10M sc16 (500 ms at 20 MS/s): P10 " << baseline
+              << ", P10 + IQ quality " << diagnostics << ", delta " << diagnostics - baseline << '\n';
 }
 }
 
@@ -449,6 +648,8 @@ int main(int argc, char** argv)
         else if (suite == "inventory") testInventory();
         else if (suite == "acquisition") testAcquisition(argv[2]);
         else if (suite == "decoder") testDecoder(argv[2]);
+        else if (suite == "continuous") testContinuous(argv[2]);
+        else if (suite == "benchmark") benchmarkPower();
         else CHECK(false);
         std::cout << suite << " passed\n";
     }
