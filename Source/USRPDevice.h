@@ -14,6 +14,9 @@
 #include <string>
 #include <vector>
 
+#include "ProtectionTest.h"
+#include <future>
+
 #include "ReaTimeFFT.h"
 #include "RxLifecycle.h"
 #include "RxStream.h"
@@ -66,6 +69,7 @@
 		rx::QualitySettings GetWiFiQualitySettings() const;
 		void SetWiFiQualitySettings(rx::QualitySettings settings);
 		bool StartWiFiScan(wifi::Band band);
+		std::future<protection::Capture> StartProtectionCapture(protection::Plan plan);
 		void StopWiFiScan();
 		wifi::ScanSnapshot GetWiFiScanStatus() const { return wifi_scanner_.snapshot(); }
 		bool ClearWiFiScanResults() { return wifi_scanner_.clear(); }
@@ -102,7 +106,10 @@
 		rx::Read ReceiveContinuous(std::span<wifi::Sc16> samples, std::optional<uint64_t>& revision, std::stop_token stop);
 		void GetUSRPData(std::stop_token stop, rx::Statistics& stats);
 		void GetWiFiData(std::stop_token stop, rx::Statistics& stats, wifi::WifiRxMonitor& monitor);
-		void GetWiFiData(std::stop_token stop, std::span<const wifi::Channel> channels, rx::Statistics& stats);
+		bool StartScan(std::vector<wifi::Channel> channels, std::shared_ptr<protection::Capture> capture = {},
+		               std::shared_ptr<std::promise<protection::Capture>> completion = {});
+		void GetWiFiData(std::stop_token stop, std::span<const wifi::Channel> channels, rx::Statistics& stats,
+		                 protection::Capture* capture);
 		void WriteRecordingChunk(const std::complex<int16_t>* samples, size_t sample_count);
 		void FinishRecording();
 		std::atomic_bool recording_running = false;

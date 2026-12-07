@@ -98,11 +98,13 @@ class UhdScanReceiver final : public wifi::ScanReceiver
 {
 public:
     UhdScanReceiver(const uhd::usrp::multi_usrp::sptr& usrp, const uhd::rx_streamer::sptr& stream,
-                    rx::StreamCommands& commands, const uint64_t& generation, rx::Statistics& stats)
-        : usrp_(usrp), stream_(stream), commands_(commands), generation_(generation), stats_(stats) {}
+                    rx::StreamCommands& commands, const uint64_t& generation, rx::Statistics& stats,
+                    std::optional<double> gain)
+        : usrp_(usrp), stream_(stream), commands_(commands), generation_(generation), stats_(stats), gain_(gain) {}
 
     wifi::RxSettings tune(const wifi::Channel& channel, std::stop_token stop) override
     {
+        if (gain_) usrp_->set_rx_gain(*gain_);
         usrp_->set_rx_freq(channel.frequencyHz());
         const auto sensors = usrp_->get_rx_sensor_names();
         const bool has_lo_lock = std::ranges::find(sensors, "lo_locked") != sensors.end();
@@ -124,6 +126,14 @@ public:
         const wifi::RxSettings settings{usrp_->get_rx_freq(), usrp_->get_rx_rate(), usrp_->get_rx_gain()};
         logSettings(settings.frequency_hz, settings.rate_hz, settings.rx_gain_db);
         return settings;
+    }
+
+    wifi::RxPath rxPath() const override
+    {
+        // UHD stream_args defaults to RX channel zero, as do the tune calls.
+        const auto info = usrp_->get_usrp_rx_info();
+        return {0, info.get("rx_antenna", ""), info.get("rx_subdev_spec", ""), info.get("rx_subdev_name", ""),
+                info.get("mboard_serial", ""), info.get("rx_serial", "")};
     }
 
     wifi::ObservationTime startBurst(size_t samples, double rate_hz) override
@@ -182,6 +192,7 @@ private:
     std::optional<rx::ReceiveProgress> progress_;
     int64_t target_ = 0;
     rx::Statistics& stats_;
+    std::optional<double> gain_;
     double rate_ = wifi::sample_rate_hz;
     std::vector<wifi::Sc16> discard_ = std::vector<wifi::Sc16>(32768);
 };
@@ -588,29 +599,7 @@ bool USRPDevice::StartWiFiScan(wifi::Band band)
 
     try
     {
-        std::vector<wifi::Channel> channels;
-        constexpr auto config = "wifi_scan_channels.txt";
-        if (std::filesystem::exists(config))
-        {
-            std::ifstream input(config);
-            if (!input)
-                throw std::runtime_error("Cannot open wifi_scan_channels.txt");
-            channels = wifi::readScanChannels(input, band);
-        }
-        else
-            channels = wifi::defaultScanChannels(band);
-
-        auto stats = std::make_shared<rx::Statistics>();
-        return rx_lifecycle_.start(rx::State::WiFiScanning,
-            [this, band, plan = std::move(channels), stats](std::stop_token stop) {
-                if (!wifi_scanner_.begin(band, plan.size()))
-                    throw std::runtime_error("Could not begin Wi-Fi scan");
-                GetWiFiData(stop, plan, *stats);
-            }, [this] { QuiesceRx(); }, [this, stats](bool stopped, const std::string& issue) {
-                wifi_scanner_.finish(stopped, issue);
-                stats->integrity = wifi_scanner_.snapshot().progress.reception;
-                logSession(rx::State::WiFiScanning, *stats);
-            });
+        return StartScan(wifi::loadScanChannels(band));
     }
     catch (const std::exception& e)
     {
@@ -619,12 +608,51 @@ bool USRPDevice::StartWiFiScan(wifi::Band band)
     }
 }
 
+std::future<protection::Capture> USRPDevice::StartProtectionCapture(protection::Plan plan)
+{
+    protection::validate(plan);
+    auto capture = std::make_shared<protection::Capture>();
+    capture->plan = std::move(plan);
+    auto completion = std::make_shared<std::promise<protection::Capture>>();
+    auto result = completion->get_future();
+    if (!StartScan(capture->plan.channels, capture, completion))
+        return {};
+    return result;
+}
+
+bool USRPDevice::StartScan(std::vector<wifi::Channel> channels, std::shared_ptr<protection::Capture> capture,
+                           std::shared_ptr<std::promise<protection::Capture>> completion)
+{
+    auto stats = std::make_shared<rx::Statistics>();
+    return rx_lifecycle_.start(rx::State::WiFiScanning,
+        [this, plan = std::move(channels), stats, capture](std::stop_token stop) {
+            if (!wifi_scanner_.begin(plan.front().band, plan.size()))
+                throw std::runtime_error("Could not begin Wi-Fi scan");
+            if (capture) capture->start = std::chrono::system_clock::now();
+            GetWiFiData(stop, plan, *stats, capture.get());
+        }, [this] { QuiesceRx(); }, [this, stats, capture, completion](bool stopped, const std::string& issue) {
+            wifi_scanner_.finish(stopped, issue);
+            const auto progress = wifi_scanner_.snapshot().progress;
+            stats->integrity = progress.reception;
+            logSession(rx::State::WiFiScanning, *stats);
+            if (capture)
+            {
+                capture->end = std::chrono::system_clock::now();
+                capture->outcome = !issue.empty() || (!stopped && progress.failed_channels) ? protection::Outcome::Failed :
+                    stopped ? protection::Outcome::Cancelled : protection::Outcome::Completed;
+                capture->issue = progress.issue;
+                completion->set_value(std::move(*capture));
+            }
+        });
+}
+
 void USRPDevice::StopWiFiScan()
 {
     rx_lifecycle_.requestStop(rx::State::WiFiScanning);
 }
 
-void USRPDevice::GetWiFiData(std::stop_token stop, std::span<const wifi::Channel> channels, rx::Statistics& stats)
+void USRPDevice::GetWiFiData(std::stop_token stop, std::span<const wifi::Channel> channels, rx::Statistics& stats,
+                            protection::Capture* capture)
 {
     AllowManualControls(false);
     if (stop.stop_requested())
@@ -639,8 +667,18 @@ void USRPDevice::GetWiFiData(std::stop_token stop, std::span<const wifi::Channel
         catch (const std::exception& e) { recover(stop, e.what()); }
         if (!stop.stop_requested())
         {
-            UhdScanReceiver receiver(usrp_device, rx_stream, commands_, streamer_generation_, stats);
-            wifi_scanner_.run(receiver, wifi, channels, stream_segment, stop, GetWiFiQualitySettings(), recover);
+            UhdScanReceiver receiver(usrp_device, rx_stream, commands_, streamer_generation_, stats,
+                                     capture ? std::optional(capture->plan.gain_db) : std::nullopt);
+            std::optional<wifi::WifiScanner::Measurement> measurement;
+            if (capture)
+                measurement = wifi::WifiScanner::Measurement{capture->plan.duration_ms,
+                    capture->plan.mode == protection::Mode::FixedChannel,
+                    [capture](auto result, auto path, auto target, auto powers, auto series) {
+                        return protection::recordDwell(*capture, std::move(result), std::move(path), target, powers, series);
+                    }};
+            wifi_scanner_.run(receiver, wifi, channels, stream_segment, stop,
+                capture ? capture->plan.quality : GetWiFiQualitySettings(), recover,
+                measurement ? &*measurement : nullptr);
         }
     }
     catch (const rx::RecoveryFailed&)
