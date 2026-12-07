@@ -112,7 +112,7 @@ public:
     uint64_t add(std::span<const std::complex<int16_t>> iq)
     {
         int64_t sum_i = 0, sum_q = 0;
-        uint64_t energy_i = 0, energy_q = 0, near = 0, saturated = 0;
+        uint64_t energy_i = 0, energy_q = 0, near_count = 0, saturated = 0;
         int peak_i = peak_i_, peak_q = peak_q_;
         uint32_t peak_power = peak_power_;
         for (auto sample : iq)
@@ -127,7 +127,7 @@ public:
             peak_i = (std::max)(peak_i, abs_i);
             peak_q = (std::max)(peak_q, abs_q);
             peak_power = (std::max)(peak_power, i2 + q2);
-            near += (abs_i >= threshold_) | (abs_q >= threshold_);
+            near_count += (abs_i >= threshold_) | (abs_q >= threshold_);
             saturated += (i == 32767) | (i == -32768) | (q == 32767) | (q == -32768);
         }
 
@@ -139,7 +139,7 @@ public:
         peak_i_ = peak_i;
         peak_q_ = peak_q;
         peak_power_ = peak_power;
-        near_ += near;
+        near_ += near_count;
         saturated_ += saturated;
         return energy_i + energy_q;
     }
