@@ -143,6 +143,12 @@
     <ClInclude Include="Source\WifiScanTypes.h">
       <Filter>Файлы заголовков</Filter>
     </ClInclude>
+    <ClInclude Include="Source\RxTransport.h">
+      <Filter>Файлы заголовков</Filter>
+    </ClInclude>
+    <ClInclude Include="Source\SpectrumDisplay.h">
+      <Filter>Файлы заголовков</Filter>
+    </ClInclude>
     <ClInclude Include="Source\WifiScanInventory.h">
       <Filter>Файлы заголовков</Filter>
     </ClInclude>

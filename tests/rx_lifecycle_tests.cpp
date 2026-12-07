@@ -443,12 +443,25 @@ void testRecovery()
         CHECK(lifecycle.state() == State::Idle && lifecycle.error().empty());
     }
 
-    std::array<Sc16, fft_size> buffer;
-    rx::Statistics stats;
+    const rx::ReceiveProgress::Clock::time_point start{};
+    rx::ReceiveProgress startup("Spectrum", 42, start);
+    for (unsigned i = 0; i < 20; ++i)
+        startup.observe(timeout(), start + i * 1ms);
     std::string issue;
-    try { rx::acquireSpectrum({}, buffer, [](auto) { return timeout(); }, [](auto) {}, stats); }
-    catch (const std::runtime_error& e) { issue = e.what(); }
-    CHECK(issue.find("stopped delivering IQ") != std::string::npos && stats.timeouts == 10);
+    try { startup.observe(timeout(), start + 750ms); }
+    catch (const rx::NoProgress& e) { issue = e.what(); }
+    CHECK(issue.find("gen 42 received no IQ") != std::string::npos);
+
+    rx::ReceiveProgress active("Spectrum", 43, start);
+    Read good{};
+    good.count = 128;
+    active.observe(good, start + 100ms);
+    active.observe(timeout(), start + 599ms);
+    issue.clear();
+    try { active.observe(timeout(), start + 600ms); }
+    catch (const rx::NoProgress& e) { issue = e.what(); }
+    CHECK(issue.find("stopped delivering IQ") != std::string::npos &&
+          issue.find("accepted samples 128") != std::string::npos);
 }
 }
 

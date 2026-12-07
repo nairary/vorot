@@ -2,6 +2,7 @@
 
 #include "IqAccumulator.h"
 #include "RxDiagnostics.h"
+#include "RxTransport.h"
 
 #include <chrono>
 #include <limits>
@@ -159,6 +160,8 @@ void drain(Receive&& receive, std::chrono::milliseconds budget = std::chrono::mi
     do
     {
         const auto read = receive();
+        if (read.error == Error::Fatal)
+            throw FatalMetadata("Fatal UHD metadata during drain: " + read.detail);
         if (read.count == 0 && read.error == Error::Timeout && !read.discontinuous())
         {
             if (++quiet_reads == 2)
@@ -167,37 +170,105 @@ void drain(Receive&& receive, std::chrono::milliseconds budget = std::chrono::mi
         else
             quiet_reads = 0;
     } while (std::chrono::steady_clock::now() < until);
-    throw std::runtime_error("UHD RX did not become quiet after STOP_CONTINUOUS");
+    throw std::runtime_error("UHD RX did not become quiet during drain");
 }
 
-// Continuous receive error policy. A short successful read is ordinary IQ.
-// Stop the session on a fatal metadata error or a sustained loss of samples.
-inline void checkContinuous(const Read& read, unsigned& idle_reads)
+// On a fresh stream, admit only IQ belonging to this hardware-timed start.
+// Once anchored, ordinary short or untimestamped reads retain their meaning.
+inline bool admitFirstBlock(Read& read, std::span<std::complex<int16_t>> samples, int64_t start_tick)
 {
-    if (read.error == Error::Fatal)
-        throw std::runtime_error(read.detail);
-    idle_reads = read.count ? 0 : idle_reads + 1;
-    if (idle_reads >= 10)
-        throw std::runtime_error("Continuous RX stopped delivering IQ. Last metadata: " + read.detail);
+    if (read.count > samples.size())
+        throw std::runtime_error("Invalid UHD sample count");
+    if (!read.payloadUsable() || !read.count)
+        return false;
+    if (!read.first_sample)
+    {
+        read.count = 0;
+        read.end_of_burst = false;
+        read.detail = "Waiting for a timestamp on new IQ";
+        return false;
+    }
+    if (*read.first_sample < start_tick)
+    {
+        const auto skip = (std::min<uint64_t>)(read.count, uint64_t(start_tick) - uint64_t(*read.first_sample));
+        read.count -= static_cast<size_t>(skip);
+        if (!read.count)
+        {
+            read.end_of_burst = false;
+            read.detail = "Discarded IQ preceding the timed start";
+            return false;
+        }
+        std::move(samples.begin() + skip, samples.begin() + skip + read.count, samples.begin());
+        read.first_sample = start_tick;
+    }
+    return true;
 }
+
+class ReceiveProgress
+{
+public:
+    using Clock = std::chrono::steady_clock;
+    ReceiveProgress(const char* mode, uint64_t generation, Clock::time_point now = Clock::now())
+        : mode_(mode), generation_(generation), start_(now), last_progress_(now) {}
+
+    void observe(const Read& read, Clock::time_point now = Clock::now())
+    {
+        using namespace std::chrono_literals;
+        if (read.error == Error::Fatal)
+            throw FatalMetadata(std::string(mode_) + " gen " + std::to_string(generation_) +
+                " | accepted samples " + std::to_string(samples_) + " | " + read.detail);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start_).count();
+        if (read.count && read.payloadUsable())
+        {
+            if (!samples_)
+                std::osyncstream(std::clog) << "[RX] " << mode_ << " gen " << generation_ << " | first IQ "
+                    << read.count << " samples after " << ms << " ms\n";
+            samples_ += read.count;
+            last_progress_ = now;
+            return;
+        }
+        if (!samples_ && initial_reports_ < 3 && !read.detail.empty() && read.detail != last_report_)
+        {
+            ++initial_reports_;
+            last_report_ = read.detail;
+            std::osyncstream(std::clog) << "[RX] " << mode_ << " gen " << generation_ << " | initial metadata +"
+                                       << ms << " ms | " << read.detail << '\n';
+        }
+        // Includes the timed start lead. Several immediately returned cached
+        // errors need not represent even one receive timeout of elapsed time.
+        if (now - last_progress_ >= (samples_ ? 500ms : 750ms))
+            throw NoProgress(std::string(mode_) + " gen " + std::to_string(generation_) +
+                (samples_ ? " stopped delivering IQ" : " received no IQ after start") +
+                " | elapsed ms " + std::to_string(ms) + " | accepted samples " + std::to_string(samples_) +
+                " | last metadata " + read.detail);
+    }
+
+private:
+    const char* mode_;
+    uint64_t generation_;
+    Clock::time_point start_, last_progress_;
+    uint64_t samples_ = 0;
+    unsigned initial_reports_ = 0;
+    std::string last_report_;
+};
 
 // Spectrum-only. The FFT callback always receives a complete contiguous block
 // from the current session. Wi-Fi uses its own packet/segment processing.
 template<class Receive, class Process>
 void acquireSpectrum(std::stop_token stop, std::span<std::complex<int16_t>> buffer,
-                     Receive&& receive, Process&& process, Statistics& stats)
+                     Receive&& receive, Process&& process, Statistics& stats,
+                     ReceiveProgress progress = ReceiveProgress("Spectrum", 0))
 {
     IqAccumulator pending(buffer.size());
     Continuity continuity;
-    unsigned idle_reads = 0;
     while (!stop.stop_requested())
     {
         const auto read = receive(buffer);
         stats.observe(read);
         const bool gap = continuity.observe(read, buffer.size(), stats.integrity);
-        if (stop.stop_requested())
+        if (stop.stop_requested() && read.error != Error::Fatal)
             break;
-        checkContinuous(read, idle_reads);
+        progress.observe(read);
         if (gap)
             pending.reset();
         if (read.payloadUsable() && read.count)

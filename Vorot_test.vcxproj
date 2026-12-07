@@ -144,6 +144,8 @@
     <ClInclude Include="Source\WifiDataDecoder.h" />
     <ClInclude Include="Source\WifiOfdm.h" />
     <ClInclude Include="Source\WifiScanTypes.h" />
+    <ClInclude Include="Source\RxTransport.h" />
+    <ClInclude Include="Source\SpectrumDisplay.h" />
     <ClInclude Include="Source\WifiScanInventory.h" />
     <ClInclude Include="Source\WifiRxMonitor.h" />
     <ClInclude Include="Source\WifiDiagnostics.h" />

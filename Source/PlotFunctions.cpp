@@ -41,8 +41,9 @@ void FFTPlot(const std::vector<float>& y, const double center_frequency, const d
         peak_x = x[index];
         peak_y = y_calib[index];
     }
-    static ImPlotAxisFlags yflags = ImPlotAxisFlags_None;
-    static ImPlotAxisFlags xflags = ImPlotAxisFlags_AutoFit;
+    auto* options = ImGui::GetStateStorage();
+    int y_axis = options->GetInt(ImGui::GetID("##spectrumAutoY"), ImPlotAxisFlags_None);
+    int x_axis = options->GetInt(ImGui::GetID("##spectrumAutoX"), ImPlotAxisFlags_AutoFit);
 
     ImVec2 available_space = ImGui::GetContentRegionAvail();
 
@@ -50,12 +51,14 @@ void FFTPlot(const std::vector<float>& y, const double center_frequency, const d
     ImVec2 plot_size = ImVec2(available_space.x, available_space.y * 0.9f);
 
     ImGui::TextUnformatted("Y: "); ImGui::SameLine();
-    ImGui::CheckboxFlags("Auto fit Y axis", (unsigned int*)&yflags, ImPlotAxisFlags_AutoFit);
+    if (ImGui::CheckboxFlags("Auto fit Y axis", &y_axis, ImPlotAxisFlags_AutoFit))
+        options->SetInt(ImGui::GetID("##spectrumAutoY"), y_axis);
     ImGui::TextUnformatted("X: "); ImGui::SameLine();
-    ImGui::CheckboxFlags("Auto fit X axis", (unsigned int*)&xflags, ImPlotAxisFlags_AutoFit);
+    if (ImGui::CheckboxFlags("Auto fit X axis", &x_axis, ImPlotAxisFlags_AutoFit))
+        options->SetInt(ImGui::GetID("##spectrumAutoX"), x_axis);
 
     if (ImPlot::BeginPlot("Spectrum", plot_size, ImPlotFlags_NoLegend)) {
-        ImPlot::SetupAxes("Frequency, kHz", "Power Spectrum, dBm", xflags, yflags);
+        ImPlot::SetupAxes("Frequency, kHz", "Power Spectrum, dBm", x_axis, y_axis);
         if (enable_low_frequency)
             ImPlot::SetupAxisLimits(ImAxis_X1, min_frequency_khz, max_frequency_khz, ImGuiCond_Always);
         ImPlotSpec line_spec;

@@ -9,7 +9,7 @@
 #include <memory>
 #include <string>
 #include <vector>
-#include <deque>
+#include "SpectrumDisplay.h"
 #include <future>
 
 #include "USRPDevice.h"
@@ -29,13 +29,11 @@ public:
 	void ESPShowRealTimeImage();
 	void CreateUSRPDevice();
 	void GetAndRenderESPData();
-	void ResetSpectrumAveraging();
-	void UpdateSpectrumAveraging(const std::vector<float>& spectrum, double sampling_rate_hz);
-	const std::vector<float>& GetSpectrumForPlot(const std::vector<float>& spectrum) const;
 	GLuint CreateTextureFromCVMat(cv::Mat& texture, const int hor, const int ver);
 	void Run();
 	~Application();
 private:
+	void ShowSpectrumMonitor();
 	void ShowWiFiScan(const wifi::ScanSnapshot& scan);
 	std::unique_ptr<USRPDevice> usrp_device = nullptr;
 	std::atomic_bool usrp_device_exists = false;
@@ -47,7 +45,9 @@ private:
 	std::vector<std::jthread> app_threads;
 	std::jthread usrp_connect_thread_;
 	std::atomic_bool usrp_connecting_ = false;
-	std::vector<float> usrp_spectrum_;
+	SpectrumDisplay usrp_spectrum_;
+	SpectrumAverage esp_average_;
+	std::vector<float> esp_display_bins_;
 	std::future<std::string> wifi_csv_export_;
 	std::string wifi_export_status_;
 	int wifi_address_scope_ = 0;
@@ -56,18 +56,11 @@ private:
 	std::vector<float> temp_data;
 	cv::Mat tmp_image;
 	cv::Mat local_image;
-	std::vector<float> averaged_data;
-	std::vector<float> average_sum;
-	std::deque<std::vector<float>> average_history;
 	std::atomic_uint64_t data_sequence = 0;
 	uint64_t last_averaged_sequence = 0;
-	bool average_spectrum_enabled = false;
 	bool enable_marker = false;
 	bool enable_low_frequency_spectrum = false;
-	bool wifi_receive_mode = false;
-	float average_time_seconds = 1.0f;
 	float recording_time_seconds = 1.0f;
-	double spectrum_display_width_khz = -1.0;
 	int selected_fft_exponent = DEFAULT_FFT_EXPONENT;
 	GLFWwindow* window = nullptr;
 	ImGuiIO io;

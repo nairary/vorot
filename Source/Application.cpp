@@ -589,8 +589,6 @@ Application::Application(const int width, const int height)
 {
     temp_data.resize(DEFAULT_FFT_SIZE);
     local_data.resize(DEFAULT_FFT_SIZE);
-    averaged_data.resize(DEFAULT_FFT_SIZE);
-    average_sum.resize(DEFAULT_FFT_SIZE);
     if (!glfwInit())
         throw std::runtime_error("GLFW runtime error");
 
@@ -662,8 +660,8 @@ void Application::ShowPlot()
 void Application::ShowWiFiScan(const wifi::ScanSnapshot& scan)
 {
     const auto state = usrp_device->GetRxState();
-    const bool busy = !rx::canStart(state);
-    ImGui::BeginDisabled(busy);
+    const bool scanning = usrp_device->ScanRequested();
+    ImGui::BeginDisabled(scanning || (!rx::canStart(state) && state != rx::State::SpectrumReceiving));
     if (ImGui::Button("Scan Wi-Fi 2.4 GHz"))
         usrp_device->StartWiFiScan(wifi::Band::GHz24);
     ImGui::SameLine();
@@ -671,12 +669,12 @@ void Application::ShowWiFiScan(const wifi::ScanSnapshot& scan)
         usrp_device->StartWiFiScan(wifi::Band::GHz5);
     ImGui::EndDisabled();
 
-    ImGui::BeginDisabled(state != rx::State::WiFiScanning);
+    ImGui::BeginDisabled(!scanning);
     if (ImGui::Button("Stop Scan"))
         usrp_device->StopWiFiScan();
     ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::BeginDisabled(busy || scan.inventory->channels.empty());
+    ImGui::BeginDisabled(scanning || scan.inventory->channels.empty());
     if (ImGui::Button("Clear Results"))
         usrp_device->ClearWiFiScanResults();
     ImGui::EndDisabled();
@@ -717,13 +715,78 @@ void Application::ShowWiFiScan(const wifi::ScanSnapshot& scan)
     }
 }
 
+void Application::ShowSpectrumMonitor()
+{
+    auto phase = usrp_device->GetSpectrumState();
+    bool enabled = phase != rx::SpectrumState::Off;
+    ImGui::BeginDisabled(!enabled && !rx::canStart(usrp_device->GetRxState()));
+    if (ImGui::Checkbox("Monitor spectrum", &enabled))
+    {
+        if (enabled)
+            usrp_device->StartStream(false);
+        else
+            usrp_device->DisableSpectrum();
+    }
+    ImGui::EndDisabled();
+    if (phase == rx::SpectrumState::Failed && enabled)
+    {
+        ImGui::SameLine();
+        if (ImGui::Button("Retry spectrum"))
+            usrp_device->StartStream(false);
+    }
+
+    usrp_spectrum_.refresh([this](auto& bins, auto& settings) {
+        return usrp_device->TakeSpectrumFrame(bins, settings);
+    });
+    phase = usrp_device->GetSpectrumState();
+    auto& average = usrp_spectrum_.average;
+    ImGui::BeginDisabled(phase != rx::SpectrumState::Live);
+    ImGui::Checkbox("Marker To Peak", &enable_marker);
+    ImGui::Checkbox("Low Frequency Spectrum", &enable_low_frequency_spectrum);
+    if (ImGui::Checkbox("Average spectrum over time", &average.enabled))
+        average.reset();
+    ImGui::BeginDisabled(!average.enabled);
+    if (ImGui::SliderFloat("Averaging time, s", &average.seconds, 0.1f, 30.0f, "%.1f"))
+        average.reset();
+    ImGui::EndDisabled();
+    ImGui::SeparatorText("IQ recording");
+    ImGui::SliderFloat("Recording time, s", &recording_time_seconds, 0.1f, 10.0f, "%.1f");
+    ImGui::BeginDisabled(usrp_device->IsRecording());
+    if (ImGui::Button("Record raw IQ"))
+        usrp_device->StartRecording(recording_time_seconds);
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    if (usrp_device->IsRecording())
+        ImGui::TextUnformatted("Recording raw IQ...");
+    else if (!usrp_device->GetLastRecordingBasePath().empty())
+        ImGui::Text("Last recording: %s", usrp_device->GetLastRecordingBasePath().string().c_str());
+
+    ImGui::Begin("Spectrum Plot");
+    switch (phase)
+    {
+    case rx::SpectrumState::Off: ImGui::TextDisabled("Spectrum monitoring off"); break;
+    case rx::SpectrumState::WaitingForFrame: ImGui::TextDisabled("Waiting for a fresh spectrum FFT"); break;
+    case rx::SpectrumState::PausedForScan: ImGui::TextDisabled("Spectrum paused \xE2\x80\x94 Wi-Fi scanning"); break;
+    case rx::SpectrumState::Failed: ImGui::TextUnformatted("Spectrum reception failed"); break;
+    case rx::SpectrumState::Live: ImGui::TextDisabled("Spectrum live"); break;
+    }
+    if (const auto issue = usrp_device->GetRxError(); !issue.empty())
+        ImGui::TextWrapped("RX: %s", issue.c_str());
+    if (!usrp_spectrum_.bins.empty())
+    {
+        const auto& rf = usrp_spectrum_.settings;
+        FFTPlot(average.display(usrp_spectrum_.bins), rf.frequency_hz, rf.rate_hz,
+                enable_low_frequency_spectrum, rf.rx_gain_db, enable_marker);
+    }
+    ImGui::End();
+}
+
 void Application::ShowUSRPInterface()
 {
     const bool connected = usrp_device_exists.load();
     const auto scan = connected ? usrp_device->GetWiFiScanStatus() : wifi::ScanSnapshot{};
     const auto state = connected ? usrp_device->GetRxState() : rx::State::Idle;
-    const bool spectrum = state == rx::State::SpectrumReceiving;
-    const bool streaming = spectrum || state == rx::State::WiFiReceiving;
+    const bool manual_wifi = state == rx::State::WiFiReceiving;
     ImGui::Begin("Spectrum Analysis");
     {
         ImGui::Begin("Receiver Parameters");
@@ -754,14 +817,14 @@ void Application::ShowUSRPInterface()
         else
         {
             ImGui::Text("USRP device connected");
-            ImGui::BeginDisabled(state == rx::State::WiFiScanning || state == rx::State::Stopping || state == rx::State::Faulted);
+            const bool adjustable = state == rx::State::Idle || manual_wifi || usrp_device->GetSpectrumState() == rx::SpectrumState::Live;
+            ImGui::BeginDisabled(!adjustable);
             // Изменяем центральную частоту
             ImGui::SliderScalar("Frequency, MHz", ImGuiDataType_Double, &current_frequency, &frequency_min, &frequency_max, "%.2f");
             //ImGui::InputDouble("USRP Frequency, MHz", &current_frequency);
             if (ImGui::IsItemDeactivatedAfterEdit())
             {
-                usrp_device->SetFrequency(current_frequency);
-                ResetSpectrumAveraging();
+                current_frequency = usrp_device->SetFrequency(current_frequency);
             }
             ImGui::Text("Current Frequency: %.2f MHz", usrp_device->GetFrequency());
 
@@ -794,7 +857,6 @@ void Application::ShowUSRPInterface()
                         {
                             selected_sampling_rate_index = i;
                             usrp_device->SetSamplingRate(sampling_rates_mhz[i]);
-                            ResetSpectrumAveraging();
                         }
                         if (is_selected)
                             ImGui::SetItemDefaultFocus();
@@ -816,11 +878,11 @@ void Application::ShowUSRPInterface()
 
             if (ImGui::IsItemDeactivatedAfterEdit())
             {
-                usrp_device->SetRXGain(current_rx_gain);
+                current_rx_gain = usrp_device->SetRXGain(current_rx_gain);
             }
             ImGui::Text("Current RX gain: %.1f dB", usrp_device->GetRXGain());
 
-            ImGui::BeginDisabled(state != rx::State::Idle);
+            ImGui::BeginDisabled(manual_wifi);
             char fft_size_label[32];
             snprintf(fft_size_label, sizeof(fft_size_label), "2^%d (%zu)", selected_fft_exponent,
                 size_t{1} << selected_fft_exponent);
@@ -835,14 +897,7 @@ void Application::ShowUSRPInterface()
                     {
                         const size_t fft_size = size_t{1} << exponent;
                         usrp_device->SetFFTSize(fft_size);
-                        usrp_spectrum_.clear();
                         selected_fft_exponent = exponent;
-                        std::lock_guard lock(receiver_mutex);
-                        temp_data.assign(fft_size, 0.0f);
-                        local_data.assign(fft_size, 0.0f);
-                        averaged_data.assign(fft_size, 0.0f);
-                        average_sum.assign(fft_size, 0.0f);
-                        ResetSpectrumAveraging();
                     }
                     if (is_selected)
                         ImGui::SetItemDefaultFocus();
@@ -850,8 +905,6 @@ void Application::ShowUSRPInterface()
                 ImGui::EndCombo();
             }
             ImGui::EndDisabled();
-            if (streaming)
-                ImGui::TextDisabled("Stop the stream to change the FFT size");
             ImGui::EndDisabled();
 
         }
@@ -859,92 +912,31 @@ void Application::ShowUSRPInterface()
         ImGui::End();
         if (connected)
         {
-            // Логика, контролирующая стрим данных
-            // wifi часть
+            ShowSpectrumMonitor();
             const auto wifi = usrp_device->GetWiFiStatus();
             bool enabled = wifi.enabled;
             const bool supported = std::abs(usrp_device->GetSamplingRate() * 1e6 - 20e6) <= 20;
-            ImGui::BeginDisabled(!rx::canStart(state));
-            ImGui::Checkbox("Turn on Wi-Fi detection", &wifi_receive_mode);
-            ImGui::EndDisabled();
             ImGui::SeparatorText("Wi-Fi reception");
-            ImGui::BeginDisabled(!supported || state == rx::State::WiFiScanning ||
-                                  state == rx::State::Stopping || state == rx::State::Faulted);
-            if (ImGui::Checkbox("Enable Wi-Fi detection", &enabled)) usrp_device->WiFiEnable(enabled);
+            ImGui::BeginDisabled(!supported || (!rx::canStart(state) && !manual_wifi));
+            if (ImGui::Checkbox("Enable Wi-Fi detection", &enabled))
+                usrp_device->WiFiEnable(enabled);
             ImGui::EndDisabled();
-            if (!supported) ImGui::TextDisabled("Requires actual RX rate of 20 MS/s");
-            if (wifi_receive_mode)
-                ImGui::TextDisabled("DSSS/CCK rates (1, 2, 5.5, 11 Mb/s) are unsupported");
-
-
-            if (const auto issue = usrp_device->GetRxError(); !issue.empty())
-                ImGui::TextWrapped("RX: %s", issue.c_str());
-            if (rx::canStart(state))
+            if (!supported) ImGui::TextDisabled("Detection requires an actual RX rate of 20 MS/s");
+            if (manual_wifi)
             {
-                if (ImGui::Button("Start stream") && usrp_device->StartStream(wifi_receive_mode))
-                {
-                    usrp_spectrum_.clear();
-                    ResetSpectrumAveraging();
-                }
+                if (ImGui::Button("Stop Wi-Fi reception"))
+                    usrp_device->StopWiFiReception();
             }
-            else if (state == rx::State::Stopping)
-                ImGui::TextDisabled("Stopping RX...");
-            else if (streaming)
+            else
             {
-                if (spectrum)
-                {
-                    auto freq = usrp_device->GetFrequency() * 1e6;
-                    auto fd = usrp_device->GetSamplingRate() * 1e6;
-                    const double max_spectrum_display_width_khz = fd / 2e3;
-                    if (spectrum_display_width_khz < 0.0 || spectrum_display_width_khz > max_spectrum_display_width_khz)
-                        spectrum_display_width_khz = max_spectrum_display_width_khz;
-                    ImGui::Text("Im streaming");
-                    ImGui::Checkbox("Marker To Peak", &enable_marker);
-                    ImGui::Checkbox("Average spectrum over time", &average_spectrum_enabled);
-                    ImGui::BeginDisabled(!average_spectrum_enabled);
-                    if (ImGui::SliderFloat("Averaging time, s", &average_time_seconds, 0.1f, 30.0f, "%.1f"))
-                        ResetSpectrumAveraging();
-                    ImGui::EndDisabled();
-
-                    ImGui::SeparatorText("IQ recording");
-                    ImGui::SliderFloat("Recording time, s", &recording_time_seconds, 0.1f, 10.0f, "%.1f");
-                    ImGui::BeginDisabled(usrp_device->IsRecording());
-                    if (ImGui::Button("Record raw IQ"))
-                        usrp_device->StartRecording(recording_time_seconds);
-                    ImGui::EndDisabled();
-                    if (usrp_device->IsRecording())
-                        ImGui::Text("Recording raw IQ...");
-                    else if (!usrp_device->GetLastRecordingBasePath().empty())
-                        ImGui::Text("Last recording: %s", usrp_device->GetLastRecordingBasePath().string().c_str());
-                    if (usrp_device->TakeSpectrumFrame(usrp_spectrum_))
-                    {
-                        data_sequence.fetch_add(1, std::memory_order_relaxed);
-                        UpdateSpectrumAveraging(usrp_spectrum_, fd);
-                    }
-
-                    ImGui::Checkbox("Low Frequency Spectrum", &enable_low_frequency_spectrum);
-                    // Отрисовка спектра
-                    ImGui::Begin("Spectrum Plot");
-                        //const double spectrum_display_width_min_khz = 0.0;
-                        //ImGui::SliderScalar(
-                        //    "Spectrum display half-width, kHz",
-                        //    ImGuiDataType_Double,
-                        //    &spectrum_display_width_khz,
-                        //    &spectrum_display_width_min_khz,
-                        //    &max_spectrum_display_width_khz,
-                        //    "%.1f"
-                        //);
-                        if (usrp_spectrum_.empty())
-                            ImGui::TextDisabled("Waiting for the first FFT frame");
-                        else
-                            FFTPlot(GetSpectrumForPlot(usrp_spectrum_), freq, fd, enable_low_frequency_spectrum, current_rx_gain, enable_marker);
-                    ImGui::End();
-
-                }
-
-                if (ImGui::Button("Stop stream"))
-                    usrp_device->StopStream();
-
+                ImGui::BeginDisabled(!rx::canStart(state) || usrp_device->GetSpectrumState() != rx::SpectrumState::Off);
+                if (ImGui::Button("Start Wi-Fi reception"))
+                    usrp_device->StartStream(true);
+                ImGui::EndDisabled();
+            }
+            if (manual_wifi)
+            {
+                ImGui::TextDisabled("DSSS/CCK rates (1, 2, 5.5, 11 Mb/s) are unsupported");
                 if (!wifi.recent.empty())
                 {
                     const auto& last = wifi.recent.back();
@@ -981,7 +973,7 @@ void Application::ShowUSRPInterface()
 
             ShowWiFiScan(scan);
             showWifiDiagnostics(*usrp_device, scan, wifi, wifi_diagnostic_channel_);
-            if (wifi_receive_mode || scan.progress.active || wifi.enabled || !wifi.recent_frames.empty() || !wifi.error.empty())
+            if (manual_wifi || scan.progress.active || wifi.enabled || !wifi.recent_frames.empty() || !wifi.error.empty())
                 showWifiFrames(wifi);
         }
     }
@@ -1035,7 +1027,7 @@ void Application::ShowESPReceiverInterface()
                 old_regime != esp_current_regime
                 )
             {
-                ResetSpectrumAveraging();
+                esp_average_.reset();
                 bool was_streaming = esp_receiver->isStreaming();
                 if (was_streaming)
                 {
@@ -1056,7 +1048,8 @@ void Application::ShowESPReceiverInterface()
                 }
             }
             // Усреднение спектра
-            ImGui::Checkbox("Average spectrum over time", &average_spectrum_enabled);
+            if (ImGui::Checkbox("Average spectrum over time", &esp_average_.enabled))
+                esp_average_.reset();
             // Выбор частоты дискретизации
 
             if (ImGui::BeginCombo("Sampling rate", esp_sampling_rates_MHz[esp_selected_sample_rate_index].c_str()))
@@ -1068,7 +1061,7 @@ void Application::ShowESPReceiverInterface()
                     {
                         esp_selected_sample_rate_index = i;
                         esp_receiver->setSampleRate(esp_sampling_rates[esp_selected_sample_rate_index]);
-                        ResetSpectrumAveraging();
+                        esp_average_.reset();
                     }
                     if (is_selected)
                         ImGui::SetItemDefaultFocus();
@@ -1095,10 +1088,18 @@ void Application::ShowESPReceiverInterface()
                 uint32_t fd_index = esp_receiver->getSampleRate();
                 double fd = esp_receiver->sampleRate(fd_index);
                 double f_c_hz = esp_current_frequency * 1e6;
-                UpdateSpectrumAveraging(local_data, fd);
-                ImGui::Begin("Spectrum Plot");
-                
-                FFTPlot(GetSpectrumForPlot(local_data), f_c_hz, fd, false, 0.0, false);
+                {
+                    std::lock_guard lock(receiver_mutex);
+                    const auto sequence = data_sequence.load(std::memory_order_relaxed);
+                    if (last_averaged_sequence != sequence)
+                    {
+                        esp_display_bins_ = local_data;
+                        last_averaged_sequence = sequence;
+                        esp_average_.update(esp_display_bins_, fd);
+                    }
+                }
+                ImGui::Begin("ESP-SDR Spectrum Plot");
+                FFTPlot(esp_average_.display(esp_display_bins_), f_c_hz, fd, false, 0.0, false);
                 ImGui::End();
 
                 if (ImGui::Button("Stop stream"))
@@ -1166,6 +1167,11 @@ void Application::CreateUSRPDevice()
     {
         std::cerr << "[RX] USRP initialization failed: " << e.what() << '\n';
     }
+    if (connected)
+    {
+        current_frequency = usrp_device->GetFrequency();
+        current_rx_gain = usrp_device->GetRXGain();
+    }
     usrp_device_exists.store(connected);
     usrp_connecting_.store(false);
 }
@@ -1201,54 +1207,6 @@ void Application::GetAndRenderESPData()
             }
         }
     }
-}
-
-void Application::ResetSpectrumAveraging()
-{
-    average_history.clear();
-    std::fill(average_sum.begin(), average_sum.end(), 0.0f);
-    std::fill(averaged_data.begin(), averaged_data.end(), 0.0f);
-    last_averaged_sequence = data_sequence.load(std::memory_order_relaxed);
-}
-
-void Application::UpdateSpectrumAveraging(const std::vector<float>& spectrum, double sampling_rate_hz)
-{
-    const uint64_t sequence = data_sequence.load(std::memory_order_relaxed);
-    if (!average_spectrum_enabled || sequence == last_averaged_sequence || spectrum.empty())
-        return;
-
-    if (average_sum.size() != spectrum.size())
-    {
-        average_sum.assign(spectrum.size(), 0.0f);
-        averaged_data.assign(spectrum.size(), 0.0f);
-        average_history.clear();
-    }
-
-    const double block_duration_seconds = static_cast<double>(spectrum.size()) / sampling_rate_hz;
-    const size_t max_blocks = std::max<size_t>(1, static_cast<size_t>(std::ceil(average_time_seconds / block_duration_seconds)));
-
-    average_history.push_back(spectrum);
-    for (size_t i = 0; i < spectrum.size(); ++i)
-        average_sum[i] += spectrum[i];
-
-    while (average_history.size() > max_blocks)
-    {
-        const auto& oldest = average_history.front();
-        for (size_t i = 0; i < oldest.size(); ++i)
-            average_sum[i] -= oldest[i];
-        average_history.pop_front();
-    }
-
-    const float scale = 1.0f / static_cast<float>(average_history.size());
-    for (size_t i = 0; i < average_sum.size(); ++i)
-        averaged_data[i] = average_sum[i] * scale;
-
-    last_averaged_sequence = sequence;
-}
-
-const std::vector<float>& Application::GetSpectrumForPlot(const std::vector<float>& spectrum) const
-{
-    return average_spectrum_enabled && !average_history.empty() ? averaged_data : spectrum;
 }
 
 GLuint Application::CreateTextureFromCVMat(cv::Mat& texture, const int hor, const int ver)

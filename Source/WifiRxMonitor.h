@@ -27,6 +27,7 @@ public:
                   Clock::time_point now = Clock::now());
     bool ingest(const rx::Read& read, std::span<const Sc16> buffer, Clock::time_point now);
     bool finish(Clock::time_point now);
+    void transportRestart();
     void setQualitySettings(rx::QualitySettings quality);
     const ContinuousRxSnapshot& snapshot() const { return snapshot_; }
 

@@ -1,11 +1,6 @@
 #pragma once
 
 #include <uhd/usrp/multi_usrp.hpp>
-#include <uhd/utils/safe_main.hpp>
-#include <uhd/utils/thread.hpp>
-#include <uhd/convert.hpp>
-#include <boost/format.hpp>
-#include <boost/program_options.hpp>
 #include <chrono>
 #include <complex>
 #include <cstdlib>
@@ -36,9 +31,13 @@
 		~USRPDevice();
 		bool StartStream(bool wifi_mode);
 		void StopStream();
+		void DisableSpectrum() { rx_lifecycle_.requestStop(rx::State::SpectrumReceiving); }
+		void StopWiFiReception() { rx_lifecycle_.requestStop(rx::State::WiFiReceiving); }
+		rx::SpectrumState GetSpectrumState() const { return rx_lifecycle_.spectrum(); }
+		bool ScanRequested() const { return rx_lifecycle_.scanRequested(); }
 		rx::State GetRxState() const { return rx_lifecycle_.state(); }
 		std::string GetRxError() const { return rx_lifecycle_.error(); }
-		bool TakeSpectrumFrame(std::vector<float>& output);
+		bool TakeSpectrumFrame(std::vector<float>& output, rx::Settings& settings);
 		bool IsRecording() const { return recording_running.load(); }
 		void StartRecording(double duration_seconds);
 		const std::filesystem::path& GetLastRecordingBasePath() const { return last_recording_base_path; }
@@ -58,9 +57,8 @@
 		double SetRXGain(const double gain);
 		// Получить усиление на приемнике в дБ.
 		double GetRXGain() const { return rx_gain.load(); };
-		// Изменить число точек FFT можно только при остановленном потоке.
 		void SetFFTSize(size_t fft_size);
-		size_t GetFFTSize() const { return fft_processor->getFFTSize(); }
+		size_t GetFFTSize() const { return requested_fft_size_.load(); }
 		// Всё что касается wifi
 		void WiFiEnable(bool enabled);
 		WiFiDemodulator::Snapshot GetWiFiStatus() const { return wifi.snapshot(); }
@@ -76,20 +74,34 @@
 		uhd::rx_streamer::sptr rx_stream;
 		uint64_t stream_segment = 0;
 		uhd::usrp::multi_usrp::sptr usrp_device;
+		uhd::device_addr_t device_address_{"type=x300"};
+		rx::StreamCommands commands_;
+		uint64_t streamer_generation_ = 0;
+		std::optional<uhd::time_spec_t> continuous_start_;
 		std::atomic<double> rx_gain = 30.0;
 		std::atomic<double> sample_rate = 20e6;
 		std::atomic<double> center_freq = 2437.0e6;
 		double master_clock_rate_ = 0;
 		std::mutex rx_control_mutex_;
 		uint64_t rx_settings_revision_ = 0;
-		std::optional<std::chrono::steady_clock::time_point> pending_burst_start_;
 		bool restore_settings_ = false;
-		bool cleanup_pending_ = false;
+		bool manual_controls_ = false;
+		bool cleanup_failed_ = false;
+		bool reopen_required_ = false;
 		bool CanAdjustRx() const;
+		void AllowManualControls(bool allowed);
+		void OpenDevice();
+		void RestoreManualSettings();
+		void CreateStream(bool scanning);
+		void CloseStream();
+		void ReopenDevice();
+		void RepairTransport(rx::Repair repair, bool scanning);
+		void StartContinuous();
+		void PrepareFFT();
 		void QuiesceRx();
 		rx::Read ReceiveContinuous(std::span<wifi::Sc16> samples, std::optional<uint64_t>& revision, std::stop_token stop);
 		void GetUSRPData(std::stop_token stop, rx::Statistics& stats);
-		void GetWiFiData(std::stop_token stop, rx::Statistics& stats);
+		void GetWiFiData(std::stop_token stop, rx::Statistics& stats, wifi::WifiRxMonitor& monitor);
 		void GetWiFiData(std::stop_token stop, std::span<const wifi::Channel> channels, rx::Statistics& stats);
 		void WriteRecordingChunk(const std::complex<int16_t>* samples, size_t sample_count);
 		void FinishRecording();
@@ -99,8 +111,10 @@
 		size_t recording_samples_remaining = 0;
 		std::filesystem::path last_recording_base_path;
 		std::unique_ptr<RealTimeFFT> fft_processor;
+		std::atomic<size_t> requested_fft_size_;
 		std::mutex spectrum_mutex_;
 		std::vector<float> spectrum_frame_;
+		rx::Settings spectrum_frame_settings_{};
 		bool spectrum_ready_ = false;
 
 		WiFiDemodulator wifi;

@@ -1,5 +1,6 @@
 #include "WifiScanner.h"
 #include "WiFiDemodulator.h"
+#include "RxTransport.h"
 
 #include <algorithm>
 #include <cmath>
@@ -76,14 +77,15 @@ void WifiScanner::publishDwell(ScanProgress& progress, DwellResult dwell)
 }
 
 void WifiScanner::run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::span<const Channel> channels,
-                      uint64_t& segment, std::stop_token stop, rx::QualitySettings quality)
+                      uint64_t& segment, std::stop_token stop, rx::QualitySettings quality, Recover recover)
 {
     auto progress = snapshot().progress;
     std::vector<Sc16> buffer(32768);
-    for (const auto& channel : channels)
+    for (size_t index = 0; index < channels.size();)
     {
         if (stop.stop_requested())
             break;
+        const auto& channel = channels[index];
         progress.phase = ScanPhase::Tuning;
         progress.channel = channel;
         progress.center_mhz = channel.frequency_mhz;
@@ -98,6 +100,7 @@ void WifiScanner::run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::spa
         bool burst_issued = false;
         bool decoder_started = false;
         bool cleanup_failed = false;
+        bool fatal_metadata = false;
         std::optional<NoisePowerWindows> noise;
         rx::SignalAccumulator signal(quality);
         rx::SegmentContext context{{}, {}, channel.number, {}};
@@ -139,7 +142,7 @@ void WifiScanner::run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::spa
 
             auto next_update = std::chrono::steady_clock::now() + 30ms;
             auto stalled_until = std::chrono::steady_clock::now() + 1500ms;
-            unsigned consecutive_timeouts = 0;
+            bool previous_timeout = false;
             while (!stop.stop_requested() && !acquisition.complete)
             {
                 const size_t request = std::min(buffer.size(), target - static_cast<size_t>(acquisition.next));
@@ -156,14 +159,9 @@ void WifiScanner::run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::spa
                 else if (read.count && !read.first_sample)
                     startGap("IQ without a hardware timestamp cannot be placed in the timed burst");
 
-                if (read.timeout)
-                {
-                    if (!consecutive_timeouts)
-                        report(Reason::ReceiverTimeout, "Timed UHD receive returned a timeout");
-                    ++consecutive_timeouts;
-                }
-                else
-                    consecutive_timeouts = 0;
+                if (read.timeout && !previous_timeout)
+                    report(Reason::ReceiverTimeout, "Timed UHD receive returned a timeout");
+                previous_timeout = read.timeout;
 
                 if (read.count && read.first_sample && !read.overrun && !read.out_of_sequence)
                 {
@@ -219,13 +217,25 @@ void WifiScanner::run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::spa
                     publish(live);
                     next_update = now + 30ms;
                 }
-                if (!acquisition.complete && (now >= stalled_until || consecutive_timeouts >= 14))
+                if (!acquisition.complete && now >= stalled_until)
                 {
                     acquisition.stalled = true;
                     dwell.issue = "Timed out receiving the 500 ms IQ burst";
                     break;
                 }
             }
+        }
+        catch (const rx::TransportError& error)
+        {
+            acquisition.stalled = true;
+            dwell.issue = error.what();
+            report(Reason::ReceiverError, dwell.issue);
+        }
+        catch (const rx::FatalMetadata& error)
+        {
+            fatal_metadata = true;
+            dwell.issue = error.what();
+            report(Reason::ReceiverError, dwell.issue);
         }
         catch (const std::exception& error)
         {
@@ -245,7 +255,8 @@ void WifiScanner::run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::spa
             catch (const std::exception& error)
             {
                 cleanup_failed = true;
-                dwell.issue = error.what();
+                if (!dwell.issue.empty()) dwell.issue += ". ";
+                dwell.issue += error.what();
                 report(Reason::ReceiverError, dwell.issue);
             }
         }
@@ -292,14 +303,35 @@ void WifiScanner::run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::spa
         dwell.measurement.validity = rx::validity(acquisition.complete && acquisition.stats.received == target
                 && dwell.issue.empty(), acquisition.stats, dwell.measurement.signal,
             dwell.noise.linear_power.has_value(), dwell.decode.phy.unsupported_ht != 0);
-        if (acquisition.complete && dwell.issue.empty())
+        const bool retry = recover && !stop.stop_requested() && !fatal_metadata &&
+            (acquisition.stalled || (acquisition.early_end && !acquisition.stats.received) || cleanup_failed);
+        const auto issue = dwell.issue;
+        if (acquisition.complete && issue.empty())
             ++progress.completed_channels;
-        else if (!dwell.issue.empty())
+        else if (!issue.empty() && !retry)
             ++progress.failed_channels;
 
         publishDwell(progress, std::move(dwell));
-        if (cleanup_failed)
-            throw std::runtime_error("Unable to stop the previous Wi-Fi burst");
+        if (retry)
+        {
+            // The partial dwell and any decoded frames are already committed.
+            // Retry only this channel, with a new segment and timed burst.
+            try { recover(stop, issue); }
+            catch (...)
+            {
+                ++progress.failed_channels;
+                publish(progress);
+                throw;
+            }
+        }
+        else
+        {
+            if (fatal_metadata)
+                throw rx::FatalMetadata(issue);
+            if (cleanup_failed)
+                throw std::runtime_error("Unable to stop the previous Wi-Fi burst: " + issue);
+            ++index;
+        }
     }
     progress.phase = ScanPhase::Restoring;
     publish(progress);
