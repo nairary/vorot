@@ -149,6 +149,7 @@ void WifiScanner::run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::spa
             dwell.context.rx = context.settings = settings;
             progress.center_mhz = settings.frequency_hz / 1e6;
             target = static_cast<size_t>(std::llround(settings.rate_hz * duration_ms / 1000.0));
+            noise.emplace(target);
             if (measurement && measurement->time_series)
             {
                 // Split at power-window edges near each half-second.
@@ -157,7 +158,6 @@ void WifiScanner::run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::spa
                 dwell.context.series_bins = (target - 1) / dwell.context.series_bin_samples + 1;
                 series.resize(dwell.context.series_bins);
             }
-            noise.emplace(target);
             burst_issued = true;
             dwell.context.acquisition_start = context.start = receiver.startBurst(target, settings.rate_hz);
             decoder.beginDwell(dwell.context);
