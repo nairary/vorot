@@ -188,17 +188,17 @@ MacParseResult MacFrameParser::parse(std::span<const uint8_t> mpdu)
 {
     constexpr size_t fcs_size = 4;
     if (mpdu.size() < 10 + fcs_size)
-        return {{}, "Truncated MPDU"};
+        return {{}, "Truncated MPDU", wifi::Reason::MacTruncated, FcsStatus::Unchecked};
     const auto body = mpdu.first(mpdu.size() - fcs_size);
     if (crc32(body) != read32(mpdu, body.size()))
-        return {{}, "MAC FCS mismatch"};
+        return {{}, "MAC FCS mismatch", wifi::Reason::FcsInvalid, FcsStatus::Failed};
 
     const auto fc = read16(body, 0);
     if ((fc & 3u) != 0)
-        return {{}, "Unsupported MAC protocol version"};
+        return {{}, "Unsupported MAC protocol version", wifi::Reason::MacInvalid, FcsStatus::Passed};
     const auto type = (fc >> 2) & 3u;
     if (type > static_cast<unsigned>(MacFrameType::Data))
-        return {{}, "Unsupported MAC frame type"};
+        return {{}, "Unsupported MAC frame type", wifi::Reason::MacInvalid, FcsStatus::Passed};
 
     MacFrame frame;
     frame.type = static_cast<MacFrameType>(type);
@@ -212,10 +212,10 @@ MacParseResult MacFrameParser::parse(std::span<const uint8_t> mpdu)
     const auto error = frame.type == MacFrameType::Control ? parseControl(body, frame)
                                                           : parseManagementOrData(body, frame, (fc & 0x8000) != 0);
     if (!error.empty())
-        return {{}, error};
+        return {{}, error, wifi::Reason::MacInvalid, FcsStatus::Passed};
     if (frame.bssid && ((frame.bssid->front() & 1u) || *frame.bssid == MacAddress{}))
         frame.bssid.reset(); // Keep only an individual BSSID.
-    return {std::move(frame), {}};
+    return {std::move(frame), {}, wifi::Reason::None, FcsStatus::Passed};
 }
 
 AmpduResult splitHtAmpdu(std::span<const uint8_t> psdu)
@@ -226,12 +226,14 @@ AmpduResult splitHtAmpdu(std::span<const uint8_t> psdu)
     {
         if (psdu.size() < delimiter_size)
         {
+            result.reason = wifi::Reason::AmpduDelimiter;
             result.error = "Truncated HT A-MPDU delimiter";
             break;
         }
         const auto field = read16(psdu, 0);
         if (psdu[3] != 0x4e || (field & 0x0f) != 0 || psdu[2] != delimiterCrc(field))
         {
+            result.reason = wifi::Reason::AmpduDelimiter;
             result.error = "Invalid HT A-MPDU delimiter";
             break;
         }
@@ -240,6 +242,7 @@ AmpduResult splitHtAmpdu(std::span<const uint8_t> psdu)
         psdu = psdu.subspan(delimiter_size);
         if (length > psdu.size())
         {
+            result.reason = wifi::Reason::AmpduTruncated;
             result.error = "Truncated HT A-MPDU subframe";
             break;
         }
@@ -251,6 +254,7 @@ AmpduResult splitHtAmpdu(std::span<const uint8_t> psdu)
         const size_t aligned_length = (length + 3) & ~size_t{3};
         if (aligned_length > psdu.size())
         {
+            result.reason = wifi::Reason::AmpduTruncated;
             result.error = "Truncated HT A-MPDU alignment padding";
             break;
         }

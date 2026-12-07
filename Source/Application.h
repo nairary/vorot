@@ -51,6 +51,7 @@ private:
 	std::future<std::string> wifi_csv_export_;
 	std::string wifi_export_status_;
 	int wifi_address_scope_ = 0;
+	int wifi_diagnostic_channel_ = -1;
 	std::vector<float> local_data;
 	std::vector<float> temp_data;
 	cv::Mat tmp_image;

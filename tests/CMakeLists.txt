@@ -16,6 +16,7 @@ add_library(wifi_receiver STATIC
     "${SOURCE}/WifiBcc.cpp"
     "${SOURCE}/WifiDataDecoder.cpp"
     "${SOURCE}/WifiOfdm.cpp"
+    "${SOURCE}/WifiRxMonitor.cpp"
     "${SOURCE}/WifiScanInventory.cpp"
     "${SOURCE}/WifiScanner.cpp")
 target_compile_features(wifi_receiver PUBLIC cxx_std_20)
@@ -41,9 +42,9 @@ enable_testing()
 foreach(suite IN ITEMS coding mac phy stream)
     add_test(NAME wifi_${suite} COMMAND wifi_tests ${suite} "${CMAKE_CURRENT_SOURCE_DIR}/vectors")
 endforeach()
-foreach(suite IN ITEMS channels power inventory acquisition decoder)
+foreach(suite IN ITEMS channels power inventory acquisition decoder continuous)
     add_test(NAME wifi_scan_${suite} COMMAND wifi_scan_tests ${suite} "${CMAKE_CURRENT_SOURCE_DIR}/vectors")
 endforeach()
-foreach(suite IN ITEMS switches spectrum recovery)
+foreach(suite IN ITEMS switches spectrum recovery continuity)
     add_test(NAME rx_${suite} COMMAND rx_lifecycle_tests ${suite})
 endforeach()

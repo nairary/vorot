@@ -1,5 +1,7 @@
 #pragma once
 
+#include "WifiDiagnostics.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -26,11 +28,15 @@ struct MacFrame
     size_t length_bytes = 0;  // includes the four-byte FCS
 };
 
+enum class FcsStatus { Unchecked, Passed, Failed };
+
 struct MacParseResult
 {
     // Present only for a supported, structurally valid MPDU with a good FCS.
     std::optional<MacFrame> frame;
     std::string_view error;
+    wifi::Reason reason = wifi::Reason::None;
+    FcsStatus fcs = FcsStatus::Unchecked;
 };
 
 class MacFrameParser
@@ -44,6 +50,7 @@ struct AmpduResult
     // Each span borrows from the input PSDU. MAC parsing validates its FCS.
     std::vector<std::span<const uint8_t>> mpdus;
     std::string_view error;
+    wifi::Reason reason = wifi::Reason::None;
 };
 
 AmpduResult splitHtAmpdu(std::span<const uint8_t> psdu);

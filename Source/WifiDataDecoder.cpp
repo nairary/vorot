@@ -163,15 +163,16 @@ WifiDataResult WifiDataDecoder::decode(std::span<const wifi::IqSample> iq, doubl
 {
     const auto layout = dataLayout(params);
     if (!layout)
-        return {{}, "Invalid OFDM DATA parameters"};
+        return {{}, "Invalid OFDM DATA parameters", wifi::Reason::DataParameters};
     if (iq.size() < layout->sampleCount() || !std::isfinite(cfo))
-        return {{}, "Missing continuous OFDM DATA samples or CFO"};
+        return {{}, "Missing continuous OFDM DATA samples or CFO",
+                iq.size() < layout->sampleCount() ? wifi::Reason::DataInsufficient : wifi::Reason::DataParameters};
     if (layout->ht && !hasHtStf(iq))
-        return {{}, "HT-STF periodicity check failed"};
+        return {{}, "HT-STF periodicity check failed", wifi::Reason::DataTraining};
 
     const auto channel = layout->ht ? htChannel(fft_, iq, cfo) : fft_.legacyChannel(iq, cfo);
     if (!wifi::hasChannelEnergy(channel))
-        return {{}, "No DATA channel estimate"};
+        return {{}, "No DATA channel estimate", wifi::Reason::DataChannel};
 
     const size_t bpsc = layout->rate.bits_per_carrier;
     const size_t data_carriers = layout->ht ? 52 : 48;
@@ -189,7 +190,7 @@ WifiDataResult WifiDataDecoder::decode(std::span<const wifi::IqSample> iq, doubl
         const auto pilots = layout->ht ? wifi::pilotValues(symbol + 3, symbol) : wifi::pilotValues(symbol + 1);
         const auto correction = wifi::pilotCorrection(received, channel, pilots);
         if (!correction)
-            return {{}, "Cannot track DATA pilot phase"};
+            return {{}, "Cannot track DATA pilot phase", wifi::Reason::DataPilots};
 
         size_t position = 0;
         for (int k = -band_edge; k <= band_edge; ++k)
@@ -215,6 +216,6 @@ WifiDataResult WifiDataDecoder::decode(std::span<const wifi::IqSample> iq, doubl
     const auto bits = wifi::decodeBcc(coded, layout->bits_through_tail, layout->rate.coding);
     auto psdu = wifi::descramblePsdu(bits, params.psdu_bytes);
     if (psdu.empty())
-        return {{}, "Cannot recover the scrambler from DATA SERVICE bits"};
+        return {{}, "Cannot recover the scrambler from DATA SERVICE bits", wifi::Reason::DataDescramble};
     return {std::move(psdu), {}};
 }

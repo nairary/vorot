@@ -18,6 +18,14 @@ struct LLTFSyncEvent
     double fine_cfo_hz = 0;
     double total_cfo_hz = 0;
     LSigResult lsig_result;
+    double lstf_correlation = 0;
+};
+
+struct LLTFRejection
+{
+    LStfEvent candidate;
+    wifi::Reason reason;
+    std::optional<double> correlation;
 };
 
 class LLTFSynchronizer
@@ -26,7 +34,7 @@ public:
     void reset(uint64_t first);
     void append(std::span<const std::complex<int16_t>> samples);
     void candidate(const LStfEvent& event);
-    std::vector<LLTFSyncEvent> process(uint64_t segment, uint64_t& rejected, bool end_of_dwell = false);
+    std::vector<LLTFSyncEvent> process(uint64_t segment, std::vector<LLTFRejection>& rejected, bool end_of_dwell = false);
 
     // These samples are contiguous, and the view is valid until the next append,
     // discard, or reset. Keep in-flight PPDUs pinned until their DATA is complete.

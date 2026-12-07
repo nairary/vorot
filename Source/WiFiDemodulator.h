@@ -31,13 +31,7 @@ struct DecodedWifiFrame
     unsigned rate_or_mcs;
     MacFrame mac;
     std::optional<wifi::Channel> channel{};
-};
-
-struct WifiPacketDiagnostic
-{
-    uint64_t segment;
-    uint64_t sample_index;
-    std::string message;
+    wifi::PacketDiagnostic diagnostic;
 };
 
 class WiFiDemodulator
@@ -61,19 +55,29 @@ public:
         std::vector<LLTFSyncEvent> recent_sync;
         std::vector<HtSigEvent> recent_ht;
         std::vector<DecodedWifiFrame> recent_frames;
-        std::vector<WifiPacketDiagnostic> recent_diagnostics;
+        wifi::PhyStatistics phy; // Continuous Wi-Fi session only. Scans publish per-dwell PHY reports.
+        std::vector<wifi::PacketDiagnostic> recent_diagnostics;
         std::string error;
     };
 
     explicit WiFiDemodulator(size_t queue_capacity = 32);
     ~WiFiDemodulator();
     void enable(bool enabled, double actual_rate_hz);
-    bool submit(std::span<const wifi::Sc16> samples, uint64_t first, uint64_t segment, bool gap);
+    enum class Submission { Accepted, Ignored, Full };
+    Submission submitMeasured(std::span<const wifi::Sc16> samples, uint64_t first, uint64_t segment, bool gap,
+                              const rx::SegmentContext& context = {});
+    bool submit(std::span<const wifi::Sc16> samples, uint64_t first, uint64_t segment, bool gap)
+    {
+        return submitMeasured(samples, first, segment, gap) == Submission::Accepted;
+    }
 
     // Called by the single Wi-Fi receive owner. finishDwell drains the FIFO,
     // including frames which complete in the last acquired samples.
     void beginDwell(const wifi::DwellContext& context);
-    wifi::DwellDecode finishDwell();
+    wifi::DwellDecode finishDwell(bool discontinuity = false);
+    void setDwellNoise(uint64_t segment, double noise_power);
+    void beginReception();
+    void breakReceptionSegment(uint64_t segment);
     Snapshot snapshot() const;
     void discardPendingIq();
 
@@ -91,6 +95,9 @@ private:
         PacketStage stage;
         bool aggregated = false;
         double lltf_power = 0;
+        double lstf_correlation = 0, lltf_correlation = 0;
+        rx::SegmentContext context;
+        std::optional<WifiPhyFormat> format;
     };
 
     struct ScanDwell
@@ -102,12 +109,18 @@ private:
 
     void run();
     void processPart(std::span<const wifi::Sc16> samples, uint64_t segment, Snapshot& batch,
-                     ScanDwell* scan, bool end_of_dwell = false);
+                     const rx::SegmentContext& context, ScanDwell* scan, bool final = false,
+                     bool discontinuity = false);
+    void finishSegment(uint64_t segment, const rx::SegmentContext& context, Snapshot& batch,
+                       ScanDwell* scan, bool discontinuity);
     bool advancePacket(PendingPacket& packet, Snapshot& batch, ScanDwell* scan);
     void parseMpdu(const PendingPacket& packet, std::span<const uint8_t> mpdu, size_t subframe,
                    Snapshot& batch, ScanDwell* scan);
-    void publish(Snapshot& batch);
-    static void diagnose(const PendingPacket& packet, std::string_view message, Snapshot& batch);
+    void publish(Snapshot& batch, bool scanning);
+    static wifi::PacketDiagnostic packetDiagnostic(const PendingPacket& packet, wifi::Reason reason,
+        std::string_view message, bool discontinuity = false);
+    static void diagnose(const PendingPacket& packet, wifi::Reason reason, std::string_view message,
+                         Snapshot& batch, bool discontinuity = false);
 
     IqQueue queue_;
     mutable std::mutex mutex_;
