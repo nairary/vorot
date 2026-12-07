@@ -129,6 +129,21 @@ bool WifiRxMonitor::ingest(const rx::Read& read, std::span<const Sc16> buffer, C
     return updated;
 }
 
+void WifiRxMonitor::transportRestart()
+{
+    if (segment_)
+    {
+        decoder_.breakReceptionSegment(segment_);
+        report(Reason::IqDiscontinuity, "Restarting UHD RX transport", true);
+        ++reception_.discontinuities;
+        ++reception_.unknown_loss_events;
+        finish(Clock::now());
+    }
+    continuity_ = {};
+    segment_ = 0; // Re-anchor timing, synchronization and noise on the next read.
+    idle_ = false;
+}
+
 bool WifiRxMonitor::finish(Clock::time_point now)
 {
     continuity_.finish(reception_);

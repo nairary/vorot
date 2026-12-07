@@ -3,6 +3,7 @@
 #include "WifiScanInventory.h"
 
 #include <memory>
+#include <functional>
 #include <mutex>
 #include <stop_token>
 
@@ -61,8 +62,9 @@ public:
     static constexpr unsigned dwell_ms = 500;
 
     bool begin(Band band, size_t channels);
+    using Recover = std::function<void(std::stop_token, const std::string&)>;
     void run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::span<const Channel> channels,
-             uint64_t& segment, std::stop_token stop, rx::QualitySettings quality = {});
+             uint64_t& segment, std::stop_token stop, rx::QualitySettings quality = {}, Recover recover = {});
     // The device owner calls finish after restoring the pre-scan tuning.
     void finish(bool stopped, std::string error = {});
     bool active() const;
