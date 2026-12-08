@@ -84,6 +84,7 @@ struct QualitySettings
 {
     double near_full_scale = 0.95;
     double warning_percent = 0.1;
+    bool operator==(const QualitySettings&) const = default;
 };
 
 struct SignalQuality
@@ -93,7 +94,7 @@ struct SignalQuality
     double peak_i = 0, peak_q = 0, peak_complex = 0;
     double rms_i = 0, rms_q = 0, dc_i = 0, dc_q = 0;
     uint64_t near_full_scale = 0;
-    uint64_t saturated = 0;
+    uint64_t saturated = 0; // IQ pairs with at least one saturated component.
     double threshold = 0.95;
     double warning_percent = 0.1;
 

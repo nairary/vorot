@@ -104,6 +104,17 @@ std::vector<Channel> readScanChannels(std::istream& settings, Band band)
     return configured ? result : defaultScanChannels(band);
 }
 
+std::vector<Channel> loadScanChannels(Band band)
+{
+    constexpr auto config = "wifi_scan_channels.txt";
+    if (!std::filesystem::exists(config))
+        return defaultScanChannels(band);
+    std::ifstream input(config);
+    if (!input)
+        throw std::runtime_error("Cannot open wifi_scan_channels.txt");
+    return readScanChannels(input, band);
+}
+
 bool isGroupAddress(const MacAddress& address)
 {
     return (address.front() & 1u) != 0;

@@ -14,6 +14,7 @@ std::string_view bandName(Band band);
 std::optional<Channel> wifiChannel(Band band, unsigned number);
 std::vector<Channel> defaultScanChannels(Band band);
 std::vector<Channel> readScanChannels(std::istream& settings, Band band);
+std::vector<Channel> loadScanChannels(Band band);
 bool isGroupAddress(const MacAddress& address);
 
 struct NoiseEstimate
@@ -35,6 +36,7 @@ public:
              bool discontinuity = false);
     NoiseEstimate estimate(std::span<const SampleInterval> occupied) const;
     std::optional<double> peakPower() const { return peak_power_; }
+    std::span<const double> linearWindowPowers() const { return powers_; }
 
 private:
     std::vector<double> powers_;

@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <numbers>
+#include <numeric>
 #include <stdexcept>
 
 using namespace std::chrono_literals;
@@ -45,6 +46,9 @@ struct Radio
     std::atomic_bool hold_finite{false}, hold_live{false}, hold_stop{false};
     std::atomic_bool finite_read_waiting{false}, stop_waiting{false};
     std::atomic_bool interrupt_live{false}, overlap{false};
+    bool experiment = false;
+    std::atomic_bool quiet{false};
+    std::atomic_size_t requested_samples{0};
     std::atomic_int waiting_live_start{0}, expected_bin{0}, stale_reads{0}, early_overflows{0}, early_timeouts{0};
     std::atomic_int clock{1};
     std::atomic<double> hz{0}, rate{0}, gain{0};
@@ -106,6 +110,10 @@ device_addr_t usrp::multi_usrp::get_usrp_rx_info() const
 {
     device_addr_t info;
     info["mboard_serial"] = "X310-test";
+    info["rx_antenna"] = "RX2";
+    info["rx_subdev_spec"] = "A:0";
+    info["rx_subdev_name"] = "UBX-160";
+    info["rx_serial"] = "UBX-test";
     return info;
 }
 
@@ -159,8 +167,13 @@ void rx_streamer::issue_stream_cmd(const stream_cmd_t& cmd)
         if (cmd.stream_mode == stream_cmd_t::STREAM_MODE_NUM_SAMPS_AND_DONE)
         {
             ++radio.bursts;
-            CHECK(cmd.num_samps == 10'000'000 && radio.rate == 20e6);
-            CHECK(radio.hz == 2412e6 || radio.hz == 5180e6);
+            CHECK(radio.rate == 20e6);
+            if (!radio.experiment)
+            {
+                CHECK(cmd.num_samps == 10'000'000);
+                CHECK(radio.hz == 2412e6 || radio.hz == 5180e6);
+            }
+            radio.requested_samples = cmd.num_samps;
             starved_ = consume(radio.starve_bursts);
         }
         else
@@ -218,7 +231,8 @@ size_t rx_streamer::recv(Sample* dst, size_t size, rx_metadata_t& md, double)
         if (!offset_)
         {
             const auto n = (std::min)(size, radio.fixture.size());
-            std::copy_n(radio.fixture.begin(), n, dst);
+            if (radio.quiet) std::fill_n(dst, n, Sample{1, 0});
+            else std::copy_n(radio.fixture.begin(), n, dst);
             offset_ += n;
             return n;
         }
@@ -227,6 +241,13 @@ size_t rx_streamer::recv(Sample* dst, size_t size, rx_metadata_t& md, double)
             radio.finite_read_waiting = true;
             std::this_thread::sleep_for(2ms);
             return timeout();
+        }
+        if (radio.experiment && cmd_.num_samps > 10'000'000 && !sequence_++)
+        {
+            const auto n = (std::min<size_t>)(size, 8192);
+            md.time_spec = cmd_.time_spec + time_spec_t::from_ticks(cmd_.num_samps / 2, radio.rate);
+            std::fill_n(dst, n, radio.quiet ? Sample{1, 0} : Sample{32767, -32768});
+            return n;
         }
         // Skip the quiet middle of the 500 ms dwell. The real scan records
         // that timestamp gap, keeps the decoded fixture and sees the real EOB.
@@ -431,6 +452,103 @@ void testCancellation(USRPDevice& device)
     }
     CHECK(radio.finite_aborts == 2 && radio.redundant_stops == 0);
 }
+
+void testProtection(USRPDevice& device)
+{
+    using namespace protection;
+    radio.experiment = true;
+    device.SetFFTSize(2048);
+    CHECK(device.SetFrequency(925) == 925 && device.SetSamplingRate(5) == 5 && device.SetRXGain(17) == 17);
+    SpectrumDisplay spectrum;
+    CHECK(device.StartStream(false));
+    expectNewFrame(device, spectrum);
+    CHECK(device.StartWiFiScan(Band::GHz24));
+    waitFor([&] { return !device.ScanRequested(); });
+    expectNewFrame(device, spectrum);
+    const auto scan_inventory = device.GetWiFiScanStatus().inventory;
+    CHECK(!scan_inventory->macs.empty());
+    const auto frozen = spectrum.bins;
+
+    const auto channel = *wifi::wifiChannel(Band::GHz24, 1);
+    Plan fixed{Mode::FixedChannel, {channel}, 5000, 21, {0.93, 0.05}};
+    radio.hold_finite = true;
+    auto baseline = device.StartProtectionCapture(fixed);
+    CHECK(baseline.valid());
+    waitFor([] { return radio.finite_read_waiting.load(); });
+    CHECK(device.GetSpectrumState() == Phase::PausedForScan && !refresh(device, spectrum) && spectrum.bins == frozen);
+    CHECK(radio.rate == 20e6 && radio.gain == 21 && radio.requested_samples == 100'000'000);
+    CHECK(!device.StartProtectionCapture(fixed).valid());
+    radio.hold_finite = false;
+    CHECK(baseline.wait_for(8s) == std::future_status::ready);
+    Experiment experiment;
+    experiment.baseline = std::make_shared<const Capture>(baseline.get());
+    expectNewFrame(device, spectrum);
+    CHECK(spectrum.settings.rate_hz == 5e6 && spectrum.settings.frequency_hz == 925e6 &&
+          spectrum.settings.rx_gain_db == 17);
+    const auto* b = primaryDwell(*experiment.baseline, channel);
+    CHECK(b && b->series.size() == 10 && std::abs(b->series.back().end_s - 5) < 1e-9);
+    CHECK(b->rx.reception.received == radio.fixture.size() + 8192 + 16);
+    CHECK(b->rx.reception.expected == 100'000'000 && b->rx.reception.lost_samples > 0);
+    CHECK(b->rx.validity.has(rx::Flag::Partial) && b->rx.validity.has(rx::Flag::PossibleClipping));
+    CHECK(b->path.antenna == "RX2" && b->path.frontend == "UBX-160" && b->phy.verifiedMpdus() > 0);
+    CHECK(b->series.front().phy.lltf_confirmed > 0 && b->series.front().phy.verifiedMpdus() > 0);
+    const auto valid = std::accumulate(b->series.begin(), b->series.end(), uint64_t{0},
+        [](auto count, const auto& bin) { return count + bin.received; });
+    CHECK(valid == b->rx.reception.received);
+
+    radio.quiet = true;
+    CHECK(device.SetRXGain(15) == 15);
+    auto active = device.StartProtectionCapture(fixed);
+    CHECK(active.valid() && active.wait_for(8s) == std::future_status::ready);
+    experiment.active = std::make_shared<const Capture>(active.get());
+    expectNewFrame(device, spectrum);
+    const auto* a = primaryDwell(*experiment.active, channel);
+    CHECK(a && incompatibility(*experiment.baseline, *experiment.active).empty() && incompatibility(*b, *a).empty());
+    CHECK(a->phy.verifiedMpdus() == 0 && !value(a, Metric::Snr, -120) && value(a, Metric::VerifiedRate, -120) == 0);
+    CHECK(value(a, Metric::Activity, -120) == 0 && value(b, Metric::Activity, -120).value_or(0) > 0);
+    CHECK(device.GetRXGain() == 15 && device.GetWiFiScanStatus().inventory == scan_inventory);
+
+    // Each requested channel is present even when no MAC frames were decoded.
+    Plan sweep{Mode::ChannelScan, {channel, *wifi::wifiChannel(Band::GHz24, 6)}, 500, 19, {}};
+    auto scan = device.StartProtectionCapture(sweep);
+    CHECK(scan.valid() && scan.wait_for(8s) == std::future_status::ready);
+    const auto result = scan.get();
+    CHECK(result.attempts.size() == 2 && result.attempts[0].channel == sweep.channels[0] &&
+          result.attempts[1].channel == sweep.channels[1]);
+    for (const auto& dwell : result.attempts)
+        CHECK(dwell.requested_samples == 10'000'000 && dwell.power.windows > 0 && dwell.phy.verifiedMpdus() == 0);
+    expectNewFrame(device, spectrum);
+
+    // Repeated replacement releases prior measurements, including the largest
+    // fixed capture. Only summaries survive the receive worker.
+    for (int i = 0; i < 7; ++i)
+    {
+        std::weak_ptr<const Capture> previous = experiment.active;
+        fixed.duration_ms = i == 0 ? 30000 : i == 1 ? 10000 : 5000;
+        auto next = device.StartProtectionCapture(fixed);
+        CHECK(next.valid() && next.wait_for(8s) == std::future_status::ready);
+        experiment.active = std::make_shared<const Capture>(next.get());
+        CHECK(previous.expired() && experiment.active->attempts.size() == 1);
+        CHECK(experiment.active->attempts[0].requested_samples == uint64_t(fixed.duration_ms) * 20000);
+        CHECK(experiment.active->attempts[0].series.size() <= 61);
+        expectNewFrame(device, spectrum);
+    }
+
+    radio.hold_finite = true;
+    radio.finite_read_waiting = false;
+    auto cancelled = device.StartProtectionCapture(fixed);
+    CHECK(cancelled.valid());
+    waitFor([] { return radio.finite_read_waiting.load(); });
+    device.StopWiFiScan();
+    CHECK(cancelled.wait_for(8s) == std::future_status::ready);
+    const auto partial = cancelled.get();
+    CHECK(partial.outcome == Outcome::Cancelled && partial.attempts.size() == 1 &&
+          partial.attempts[0].rx.validity.has(rx::Flag::Partial));
+    radio.hold_finite = false;
+    expectNewFrame(device, spectrum);
+    CHECK(!radio.overlap && radio.finite_aborts == 1);
+}
+
 }
 
 int main(int argc, char** argv)
@@ -449,6 +567,7 @@ int main(int argc, char** argv)
             if (suite == "handoffs") testHandoffs(device);
             else if (suite == "transport") testTransport(device);
             else if (suite == "cancellation") testCancellation(device);
+            else if (suite == "protection") testProtection(device);
             else throw std::runtime_error("Unknown suite " + suite);
         }
         CHECK(!radio.overlap && radio.streams == 0 && radio.devices == 0);

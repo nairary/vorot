@@ -1291,6 +1291,7 @@ void Application::Run()
         }
         ShowESPReceiverInterface();
         ShowUSRPInterface();
+        protection_test_.show(usrp_device_exists.load() ? usrp_device.get() : nullptr);
         // Rendering
         ImGui::Render();
         int display_w, display_h;

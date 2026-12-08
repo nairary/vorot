@@ -142,7 +142,9 @@ void WiFiDemodulator::beginDwell(const wifi::DwellContext& context)
     std::lock_guard lock(mutex_);
     if (scan_)
         throw std::logic_error("A Wi-Fi dwell is already active");
-    scan_ = std::make_shared<ScanDwell>(ScanDwell{context, {}});
+    auto scan = std::make_shared<ScanDwell>(ScanDwell{context, {}});
+    scan->decode.series.resize(context.series_bins);
+    scan_ = std::move(scan);
     ++generation_;
 }
 
@@ -258,6 +260,14 @@ void WiFiDemodulator::run()
                 if (scan)
                 {
                     scan->decode.phy += batch.phy;
+                    if (!scan->decode.series.empty())
+                    {
+                        // Attribute detections to the block that completed their processing.
+                        // A final decoder flush belongs to the preceding block.
+                        const auto end = block.end_of_dwell ? next : block.first + block.samples.size();
+                        if (end && (end - 1) / scan->context.series_bin_samples < scan->decode.series.size())
+                            scan->decode.series[(end - 1) / scan->context.series_bin_samples] += batch.phy;
+                    }
                     for (const auto& event : batch.recent_diagnostics)
                         wifi::remember(scan->decode.diagnostics, event);
                 }

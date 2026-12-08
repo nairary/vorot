@@ -13,6 +13,7 @@
 #include <future>
 
 #include "USRPDevice.h"
+#include "ProtectionTestUI.h"
 #include "PlotFunctions.h"
 #include "EspSdrReceiver.h"
 
@@ -45,6 +46,7 @@ private:
 	std::vector<std::jthread> app_threads;
 	std::jthread usrp_connect_thread_;
 	std::atomic_bool usrp_connecting_ = false;
+	ProtectionTestUI protection_test_;
 	SpectrumDisplay usrp_spectrum_;
 	SpectrumAverage esp_average_;
 	std::vector<float> esp_display_bins_;

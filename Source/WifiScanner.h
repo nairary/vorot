@@ -27,6 +27,7 @@ public:
     virtual ~ScanReceiver() = default;
     // Return after tuning, settling, and discarding transition samples.
     virtual RxSettings tune(const Channel& channel, std::stop_token stop) = 0;
+    virtual RxPath rxPath() const { return {}; }
     virtual ObservationTime startBurst(size_t samples, double rate_hz) = 0;
     virtual ScanRead receive(std::span<Sc16> buffer) = 0;
     virtual void stopBurst() = 0;
@@ -59,12 +60,21 @@ struct ScanSnapshot
 class WifiScanner
 {
 public:
-    static constexpr unsigned dwell_ms = 500;
+    static constexpr unsigned dwell_ms = scan_dwell_ms;
 
     bool begin(Band band, size_t channels);
     using Recover = std::function<void(std::stop_token, const std::string&)>;
+    // The callback runs on the RX owner before publishing progress. Its
+    // spans are valid only during the call. Return the verified MPDU count.
+    struct Measurement
+    {
+        unsigned duration_ms = dwell_ms;
+        bool time_series = false;
+        std::function<uint64_t(DwellResult, RxPath, size_t, std::span<const double>,
+                               std::span<const uint64_t>)> record;
+    };
     void run(ScanReceiver& receiver, WiFiDemodulator& decoder, std::span<const Channel> channels,
-             uint64_t& segment, std::stop_token stop, rx::QualitySettings quality = {}, Recover recover = {});
+             uint64_t& segment, std::stop_token stop, rx::QualitySettings quality = {}, Recover recover = {}, const Measurement* measurement = nullptr);
     // The device owner calls finish after restoring the pre-scan tuning.
     void finish(bool stopped, std::string error = {});
     bool active() const;
@@ -73,7 +83,8 @@ public:
 
 private:
     void publish(const ScanProgress& progress);
-    void publishDwell(ScanProgress& progress, DwellResult dwell);
+    void publishDwell(ScanProgress& progress, DwellResult dwell, const Measurement* measurement,
+                      RxPath path, size_t target, std::span<const double> powers, std::span<const uint64_t> series);
 
     mutable std::mutex mutex_;
     ScanProgress progress_;

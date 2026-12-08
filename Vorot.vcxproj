@@ -122,6 +122,9 @@
     <ClCompile Include="Source\WifiOfdm.cpp" />
     <ClCompile Include="Source\WifiScanInventory.cpp" />
     <ClCompile Include="Source\WifiRxMonitor.cpp" />
+    <ClCompile Include="Source\ProtectionTest.cpp" />
+    <ClCompile Include="Source\ProtectionExperimentIO.cpp" />
+    <ClCompile Include="Source\ProtectionTestUI.cpp" />
     <ClCompile Include="Source\WifiScanner.cpp" />
     <ClCompile Include="Source\WiFiDemodulator.cpp" />
   </ItemGroup>
@@ -152,6 +155,9 @@
     <ClInclude Include="Source\WifiRxMonitor.h" />
     <ClInclude Include="Source\WifiDiagnostics.h" />
     <ClInclude Include="Source\RxDiagnostics.h" />
+    <ClInclude Include="Source\ProtectionTest.h" />
+    <ClInclude Include="Source\ProtectionTestUI.h" />
+    <ClInclude Include="Source\ext\picojson\picojson.h" />
     <ClInclude Include="Source\WifiScanner.h" />
     <ClInclude Include="Source\WiFiDemodulator.h" />
   </ItemGroup>
